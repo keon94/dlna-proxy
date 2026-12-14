@@ -89,6 +89,8 @@ dlna-proxy -u http://REMOTE_SERVER:8200/rootDesc.xml -p LOCAL_IP:8200 -vv
 
 This binds a local TCP proxy that forwards connections to the remote server. The proxy intercepts HTTP responses and **rewrites URLs on the fly**, replacing references to the remote server with the local proxy address. This ensures that DLNA clients receive URLs they can actually reach, even when the original server URLs in XML descriptions and other responses would be inaccessible from the client's network.
 
+When `-p` names a concrete IPv4 address, SSDP joins and sends multicast on that address's interface. Without one, SSDP uses the operating system's default multicast interface. On Linux and Android, `--iface` overrides this selection by binding the sockets to a device. Windows does not support `--iface`; use a concrete IPv4 `-p` address there.
+
 ### Change the announced name
 
 In proxy mode, you can change the name that clients display for the server (the `friendlyName` from its device description). This is handy when the same server is also known on another network, or you want to tell it apart:
@@ -126,7 +128,7 @@ Options:
   -d, --interval <DURATION>            Interval at which we will check the remote server's presence
                                        and broadcast on its behalf, in seconds (default: 895)
   -p, --proxy <IP:PORT>                IP address & port where to bind proxy
-  -i, --iface <IFACE>                  Network interface on which to broadcast (requires root or CAP_NET_RAW)
+  -i, --iface <IFACE>                  Network interface on which to broadcast (Linux/Android only; requires root or CAP_NET_RAW)
   -w, --wait [<SECONDS>]               Wait for remote server to become available at startup.
                                        Retries every SECONDS (default: 30)
       --connect-timeout <SECONDS>      HTTP connect timeout for fetching XML description (default: 2)

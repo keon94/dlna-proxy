@@ -1,6 +1,6 @@
 use socket2::{Domain, Protocol, Socket, Type};
 use std::{
-    net::{Ipv4Addr, SocketAddrV4},
+    net::{Ipv4Addr, SocketAddr, SocketAddrV4},
     sync::Arc,
     time::Duration,
 };
@@ -51,6 +51,7 @@ impl SSDPManager {
         broadcast_period: Duration,
         connect_timeout: Option<Duration>,
         broadcast_iface: Option<String>,
+        multicast_interface: Ipv4Addr,
     ) -> Result<Self> {
         let mut http_client = reqwest::Client::builder();
 
@@ -60,7 +61,8 @@ impl SSDPManager {
 
         let http_client = http_client.build().context("Failed to build HTTP client")?;
 
-        let (listen_socket, broadcast_socket) = ssdp_sockets(broadcast_iface).await?;
+        let (listen_socket, broadcast_socket) =
+            ssdp_sockets(broadcast_iface, multicast_interface).await?;
 
         let cache_max_age = match broadcast_period.as_secs() {
             n if n < 20 => 20,
@@ -88,7 +90,31 @@ impl SSDPManager {
     }
 }
 
-async fn ssdp_sockets(broadcast_iface: Option<String>) -> Result<(Arc<UdpSocket>, Arc<UdpSocket>)> {
+pub fn multicast_interface(proxy: Option<SocketAddr>, iface: Option<&str>) -> Result<Ipv4Addr> {
+    #[cfg(target_os = "windows")]
+    if iface.is_some() {
+        anyhow::bail!("--iface is not supported on Windows; use a concrete IPv4 --proxy address to select the SSDP interface");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    let _ = iface;
+
+    // A device binding takes precedence over the proxy address on Linux and Android.
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    if iface.is_some() {
+        return Ok(Ipv4Addr::UNSPECIFIED);
+    }
+
+    Ok(match proxy {
+        Some(SocketAddr::V4(addr)) if !addr.ip().is_unspecified() => *addr.ip(),
+        _ => Ipv4Addr::UNSPECIFIED,
+    })
+}
+
+async fn ssdp_sockets(
+    broadcast_iface: Option<String>,
+    multicast_interface: Ipv4Addr,
+) -> Result<(Arc<UdpSocket>, Arc<UdpSocket>)> {
     // Create listen socket using socket2 to set SO_REUSEADDR/SO_REUSEPORT BEFORE binding
     let listen_socket = {
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
@@ -98,6 +124,12 @@ async fn ssdp_sockets(broadcast_iface: Option<String>) -> Result<(Arc<UdpSocket>
         socket
             .set_reuse_address(true)
             .context("Failed to set SO_REUSEADDR on listen socket")?;
+
+        if !multicast_interface.is_unspecified() {
+            socket
+                .set_multicast_if_v4(&multicast_interface)
+                .context("Failed to set IP_MULTICAST_IF on listen socket")?;
+        }
 
         // On Linux, also set SO_REUSEPORT for multicast
         #[cfg(target_os = "linux")]
@@ -128,6 +160,12 @@ async fn ssdp_sockets(broadcast_iface: Option<String>) -> Result<(Arc<UdpSocket>
         socket
             .set_reuse_address(true)
             .context("Failed to set SO_REUSEADDR on broadcast socket")?;
+
+        if !multicast_interface.is_unspecified() {
+            socket
+                .set_multicast_if_v4(&multicast_interface)
+                .context("Failed to set IP_MULTICAST_IF on broadcast socket")?;
+        }
 
         #[cfg(target_os = "linux")]
         socket
@@ -164,15 +202,65 @@ async fn ssdp_sockets(broadcast_iface: Option<String>) -> Result<(Arc<UdpSocket>
         panic!("Cannot set broadcast address on MacOS (yet)")
     }
 
+    if multicast_interface.is_unspecified() {
+        info!(target: "dlnaproxy", "SSDP multicast interface address: OS default");
+    } else {
+        info!(target: "dlnaproxy", "SSDP multicast interface address: {}", multicast_interface);
+    }
+
     listen_socket
-        .join_multicast_v4(SSDP_ADDRESS.0, Ipv4Addr::UNSPECIFIED)
+        .join_multicast_v4(SSDP_ADDRESS.0, multicast_interface)
         .context("Failed to join SSDP multicast group on listen socket.")?;
 
     broadcast_socket
-        .join_multicast_v4(SSDP_ADDRESS.0, Ipv4Addr::UNSPECIFIED)
+        .join_multicast_v4(SSDP_ADDRESS.0, multicast_interface)
         .context("Failed to join SSDP multicast group on broadcast socket.")?;
 
     Ok((Arc::new(listen_socket), Arc::new(broadcast_socket)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proxy_address_selects_multicast_interface() {
+        let proxy = "192.0.2.10:8096".parse().unwrap();
+        assert_eq!(
+            multicast_interface(Some(proxy), None).unwrap(),
+            Ipv4Addr::new(192, 0, 2, 10)
+        );
+    }
+
+    #[test]
+    fn fallback_uses_os_default() {
+        for proxy in [
+            None,
+            Some("0.0.0.0:8096".parse().unwrap()),
+            Some("[::1]:8096".parse().unwrap()),
+        ] {
+            assert_eq!(
+                multicast_interface(proxy, None).unwrap(),
+                Ipv4Addr::UNSPECIFIED
+            );
+        }
+    }
+
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    #[test]
+    fn device_override_takes_precedence() {
+        let proxy = "192.0.2.10:8096".parse().unwrap();
+        assert_eq!(
+            multicast_interface(Some(proxy), Some("eth0")).unwrap(),
+            Ipv4Addr::UNSPECIFIED
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_rejects_unsupported_device_override() {
+        assert!(multicast_interface(None, Some("Ethernet")).is_err());
+    }
 }
 
 pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {

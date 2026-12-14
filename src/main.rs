@@ -38,7 +38,7 @@ struct CommandLineConf {
     #[clap(short = 'p', long, value_name = "IP:PORT", value_parser)]
     proxy: Option<SocketAddr>,
 
-    /// Network interface on which to broadcast (requires root or CAP_NET_RAW capability).
+    /// Network interface on which to broadcast (Linux/Android only; requires root or CAP_NET_RAW).
     #[clap(short, long, value_name = "IFACE")]
     iface: Option<String>,
 
@@ -81,6 +81,8 @@ async fn main() -> Result<()> {
 
     println!("dlna-proxy v{}", VERSION);
 
+    let ssdp_interface =
+        ssdp::multicast_interface(config.proxy, config.broadcast_iface.as_deref())?;
     let mut url = config.description_url;
 
     let _tcp_proxy_thread = if let Some(proxy_addr) = config.proxy {
@@ -107,12 +109,12 @@ async fn main() -> Result<()> {
     debug!(target: "dlnaproxy", "Desc URL: '{}', interval: {}s, verbosity: {}", url, config.period.as_secs(), config.verbose);
 
     let wait_mode = config.wait.is_some();
-
     let ssdp = SSDPManager::new(
         url.as_str(),
         config.period,
         Some(config.connect_timeout),
         config.broadcast_iface,
+        ssdp_interface,
     )
     .await?;
 
