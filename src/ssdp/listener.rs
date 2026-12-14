@@ -40,7 +40,11 @@ pub(crate) fn parse_ssdp(buffer: &[u8]) -> Result<(String, HashMap<String, Cow<'
     Ok((method, header_map))
 }
 
-pub async fn listen_task(ssdp_socket: Arc<UdpSocket>, ssdp_helper: Arc<InteractiveSSDP>) {
+pub async fn listen_task(
+    ssdp_socket: Arc<UdpSocket>,
+    response_socket: Arc<UdpSocket>,
+    ssdp_helper: Arc<InteractiveSSDP>,
+) {
     debug!(target: "dlnaproxy", "Listen task up and running!");
 
     loop {
@@ -81,7 +85,7 @@ pub async fn listen_task(ssdp_socket: Arc<UdpSocket>, ssdp_helper: Arc<Interacti
             if should_respond {
                 info!(target: "dlnaproxy", "Responding to M-SEARCH request (ST: {st}) from {sender}.", st=header, sender=src_addr);
 
-                if let Err(msg) = ssdp_helper.send_ok(&ssdp_socket, src_addr).await {
+                if let Err(msg) = ssdp_helper.send_ok(&response_socket, src_addr).await {
                     warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {}", msg);
                 } else {
                     info!(target: "dlnaproxy", "Sent ssdp:ok on local SSDP channel!");

@@ -91,6 +91,14 @@ This binds a local TCP proxy that forwards connections to the remote server. The
 
 When `-p` names a concrete IPv4 address, SSDP joins and sends multicast on that address's interface. Without one, SSDP uses the operating system's default multicast interface. On Linux and Android, `--iface` overrides this selection by binding the sockets to a device. Windows does not support `--iface`; use a concrete IPv4 `-p` address there.
 
+On Windows, the UDP 1900 listener enables address reuse before binding and receives multicast M-SEARCH requests. Announcements and unicast M-SEARCH responses use a separate ephemeral socket, so the proxy does not need exclusive ownership of UDP 1900. To verify coexistence on a Windows host, check that SSDP Discovery and UPnP Device Host are running, record the devices found by Windows' UPnP Device Finder, run the proxy, and repeat the search. The previously found devices should remain discoverable while the proxied server also appears. This requires live Windows and LAN testing; a successful cross build alone does not verify coexistence.
+
+```powershell
+Get-Service SSDPSRV,upnphost
+$finder = New-Object -ComObject UPnP.UPnPDeviceFinder
+$finder.FindByType('upnp:rootdevice', 0) | Select-Object FriendlyName,UniqueDeviceName
+```
+
 ### Change the announced name
 
 In proxy mode, you can change the name that clients display for the server (the `friendlyName` from its device description). This is handy when the same server is also known on another network, or you want to tell it apart:

@@ -120,7 +120,8 @@ async fn ssdp_sockets(
         let socket = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))
             .context("Failed to create listen socket")?;
 
-        // Set SO_REUSEADDR before binding - allows multiple processes to bind to the same port
+        // Windows delivers multicast to sockets sharing this group and port when
+        // SO_REUSEADDR is set before bind. Do not set SO_EXCLUSIVEADDRUSE.
         socket
             .set_reuse_address(true)
             .context("Failed to set SO_REUSEADDR on listen socket")?;
@@ -172,8 +173,18 @@ async fn ssdp_sockets(
             .set_reuse_port(true)
             .context("Failed to set SO_REUSEPORT on broadcast socket")?;
 
-        // Bind to ephemeral port for NOTIFY announcements
-        let addr = SocketAddrV4::new(BROADCAST_ADDRESS.0, BROADCAST_ADDRESS.1);
+        // On Windows, bind the selected address so unicast M-SEARCH responses
+        // and multicast announcements use the same LAN source address.
+        #[cfg(target_os = "windows")]
+        let bind_ip = if multicast_interface.is_unspecified() {
+            BROADCAST_ADDRESS.0
+        } else {
+            multicast_interface
+        };
+        #[cfg(not(target_os = "windows"))]
+        let bind_ip = BROADCAST_ADDRESS.0;
+
+        let addr = SocketAddrV4::new(bind_ip, BROADCAST_ADDRESS.1);
         socket
             .bind(&addr.into())
             .context("Failed to bind SSDP broadcast socket")?;
@@ -282,9 +293,16 @@ pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {
     let _broadcast_handle =
         tokio::task::spawn(broadcast_task(ssdp.broadcaster, ssdp.broadcast_period));
 
-    // Listen task uses the socket bound to port 1900 to receive M-SEARCH queries
+    // On Windows, keep port 1900 for multicast reception only. Sending unicast
+    // replies from the ephemeral socket avoids sharing unicast traffic on port 1900.
+    #[cfg(target_os = "windows")]
+    let response_socket = ssdp.broadcast_socket.clone();
+    #[cfg(not(target_os = "windows"))]
+    let response_socket = ssdp.listen_socket.clone();
+
     let _listener_handle = tokio::task::spawn(listen_task(
         ssdp.listen_socket,
+        response_socket,
         ssdp.interactive_ssdp.clone(),
     ));
 
