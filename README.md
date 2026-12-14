@@ -157,6 +157,23 @@ Instead of command line arguments, you can use a TOML config file:
 dlna-proxy -c /path/to/config.toml
 ```
 
+### Windows scheduled task
+
+To run the proxy as a manually started background task on Windows, first copy `config.toml.example` to a local TOML file and edit its values. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
+
+Run the installer from PowerShell with paths to the Windows executable and the config file:
+
+```powershell
+Copy-Item .\config.toml.example .\dlnaproxy.toml
+# Edit dlnaproxy.toml before installing the task.
+.\install-windows-task.ps1 -ExecutablePath .\dlna-proxy.exe -ConfigPath .\dlnaproxy.toml
+Start-ScheduledTask -TaskName 'DLNA Proxy'
+Get-ScheduledTask -TaskName 'DLNA Proxy'
+Stop-ScheduledTask -TaskName 'DLNA Proxy'
+```
+
+The task has no trigger, so it does not start at boot or login. It runs as the user who installs it, even when that user is signed out, and does not store a password. Keep the executable and config on local disks at their registered paths; this passwordless task account cannot use authenticated network shares. Run the installer with a different task name if you need a second instance. To remove the task, run `Unregister-ScheduledTask -TaskName 'DLNA Proxy'`. Run the executable directly with `-c` when you need its console logs.
+
 Example config (`config.toml.example`):
 
 ```toml
@@ -173,9 +190,9 @@ period = 895
 # Optional - if not set, no proxy is started
 #proxy = "192.168.1.50:8200"
 
-# Network interface on which to broadcast SSDP messages
+# Linux/Android device override for SSDP multicast (not supported on Windows)
 # Requires root or CAP_NET_RAW capability
-# Optional - if not set, broadcasts on all interfaces
+# With no override, a concrete IPv4 proxy address selects the multicast interface
 #iface = "eth0"
 
 # Wait for remote server to become available at startup
