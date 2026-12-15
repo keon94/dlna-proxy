@@ -71,7 +71,7 @@ Or build from source:
 make build-linux
 ```
 
-`make build-windows` cross-builds the 64-bit Windows GNU executable and registers the Windows scheduled task to use that executable. It expects a local `config.toml`; from WSL, it invokes Windows PowerShell after the build. You can set `WINDOWS_TARGET` or `CONFIG` to override the defaults.
+`make build-windows` cross-builds the 64-bit Windows GNU executable. Run `make windows-task` separately to register or update the Windows scheduled task for that executable. Task registration expects a local `config.toml`; from WSL, it invokes Windows PowerShell. You can set `WINDOWS_TARGET`, `CONFIG`, or `TASK_NAME` to override the defaults.
 
 ## Usage
 
@@ -161,14 +161,14 @@ dlna-proxy -c /path/to/config.toml
 
 ### Windows scheduled task
 
-The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the freshly built executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` from WSL. The target updates the existing `DLNA Proxy` task to use the new executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
+The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` followed by `make windows-task` from WSL. The task command updates the existing `DLNA Proxy` task to use the executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
 
 To register manually from PowerShell instead:
 
 ```powershell
 Copy-Item .\config.toml.example .\config.toml
 # Edit config.toml before installing the task.
-.\install-windows-task.ps1
+.\dlnaproxy.wintask.ps1
 Start-ScheduledTask -TaskName 'DLNA Proxy'
 Get-ScheduledTask -TaskName 'DLNA Proxy'
 Stop-ScheduledTask -TaskName 'DLNA Proxy'
