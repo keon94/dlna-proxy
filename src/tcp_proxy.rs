@@ -31,6 +31,7 @@ pub enum NameOverride {
 pub struct TCPProxy {
     connect_timeout: Duration,
     stream_timeout: Duration,
+    origin_addrs: Vec<SocketAddr>,
     rewriter: Arc<BodyRewriter>,
 }
 
@@ -56,10 +57,11 @@ impl TCPProxy {
     pub fn new(
         connect_timeout: Duration,
         stream_timeout: Duration,
-        origin_addr: SocketAddr,
+        origin_addrs: Vec<SocketAddr>,
         proxy_addr: SocketAddr,
         name_override: Option<NameOverride>,
     ) -> Self {
+        let origin_addr = origin_addrs[0];
         // Create URL bases for rewriting (e.g., "http://192.168.1.41:55555" -> "http://192.168.1.52:8100")
         let origin_url_base = format!("http://{}:{}", origin_addr.ip(), origin_addr.port());
         let proxy_url_base = format!("http://{}:{}", proxy_addr.ip(), proxy_addr.port());
@@ -67,6 +69,7 @@ impl TCPProxy {
         TCPProxy {
             connect_timeout,
             stream_timeout,
+            origin_addrs,
             rewriter: Arc::new(BodyRewriter {
                 origin_url_base,
                 proxy_url_base,
@@ -85,12 +88,13 @@ impl TCPProxy {
 
         let connect_timeout = self.connect_timeout;
         let stream_timeout = self.stream_timeout;
+        let origin_addrs = self.origin_addrs;
         let rewriter = self.rewriter;
 
         Ok(tokio::spawn(async move {
             listen_loop(
                 listener,
-                to,
+                origin_addrs,
                 connect_timeout,
                 stream_timeout,
                 rewriter,
@@ -102,7 +106,7 @@ impl TCPProxy {
 
 async fn listen_loop(
     listener: TcpListener,
-    origin: SocketAddr,
+    origin_addrs: Vec<SocketAddr>,
     connect_timeout: Duration,
     _stream_timeout: Duration,
     rewriter: Arc<BodyRewriter>,
@@ -129,15 +133,10 @@ async fn listen_loop(
         };
 
         // Connect to origin with timeout
-        let to_stream = match timeout(connect_timeout, TcpStream::connect(origin)).await {
-            Ok(Ok(stream)) => stream,
-            Ok(Err(e)) => {
-                warn!(target: "dlnaproxy", "Failed to connect to origin {}: {}", origin, e);
-                // permit is dropped here, releasing the slot
-                continue;
-            }
-            Err(_) => {
-                warn!(target: "dlnaproxy", "Timeout connecting to origin {}", origin);
+        let to_stream = match connect_to_origin(&origin_addrs, connect_timeout).await {
+            Ok((stream, _connected_addr)) => stream,
+            Err(e) => {
+                warn!(target: "dlnaproxy", "Failed to connect to origin at any resolved address {:?}: {}", origin_addrs, e);
                 // permit is dropped here, releasing the slot
                 continue;
             }
@@ -153,6 +152,30 @@ async fn listen_loop(
 
         debug!(target: "dlnaproxy", "Successfully established a connection with client: {}", peer_addr);
     }
+}
+
+async fn connect_to_origin(
+    addresses: &[SocketAddr],
+    connect_timeout: Duration,
+) -> io::Result<(TcpStream, SocketAddr)> {
+    let mut last_error = None;
+
+    for address in addresses {
+        match timeout(connect_timeout, TcpStream::connect(*address)).await {
+            Ok(Ok(stream)) => return Ok((stream, *address)),
+            Ok(Err(error)) => last_error = Some(error),
+            Err(_) => {
+                last_error = Some(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    format!("connection to {address} timed out"),
+                ));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::AddrNotAvailable, "origin resolved to no addresses")
+    }))
 }
 
 async fn handle_conn(

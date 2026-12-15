@@ -1,16 +1,23 @@
-# Register dlna-proxy as a manually started Windows scheduled task.
+# Register dlna-proxy as a delayed Windows sign-in task.
 [CmdletBinding(SupportsShouldProcess = $true)]
 param(
-    [Parameter(Mandatory = $true)]
     [string]$ExecutablePath,
 
-    [Parameter(Mandatory = $true)]
     [string]$ConfigPath,
 
-    [string]$TaskName = 'DLNA Proxy'
+    [string]$TaskName = 'DLNA Proxy',
+
+    [switch]$Force
 )
 
 $ErrorActionPreference = 'Stop'
+
+if ([string]::IsNullOrWhiteSpace($ExecutablePath)) {
+    $ExecutablePath = Join-Path $PSScriptRoot 'target\x86_64-pc-windows-gnu\release\dlna-proxy.exe'
+}
+if ([string]::IsNullOrWhiteSpace($ConfigPath)) {
+    $ConfigPath = Join-Path $PSScriptRoot 'config.toml'
+}
 
 $executable = (Resolve-Path -LiteralPath $ExecutablePath -ErrorAction Stop).ProviderPath
 $config = (Resolve-Path -LiteralPath $ConfigPath -ErrorAction Stop).ProviderPath
@@ -26,12 +33,14 @@ if ([IO.Path]::GetExtension($executable) -ne '.exe') {
 if ([string]::IsNullOrWhiteSpace($TaskName)) {
     throw 'TaskName cannot be empty'
 }
-if (Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue) {
+if ((Get-ScheduledTask -TaskName $TaskName -TaskPath '\' -ErrorAction SilentlyContinue) -and -not $Force) {
     throw "Scheduled task already exists: $TaskName"
 }
 
 $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
 $action = New-ScheduledTaskAction -Execute $executable -Argument "-c `"$config`"" -WorkingDirectory (Split-Path -Parent $executable)
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+$trigger.Delay = 'PT1M'
 $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType S4U -RunLevel Limited
 $settings = New-ScheduledTaskSettingsSet `
     -ExecutionTimeLimit ([TimeSpan]::Zero) `
@@ -41,9 +50,17 @@ $settings = New-ScheduledTaskSettingsSet `
     -RestartCount 3 `
     -RestartInterval (New-TimeSpan -Minutes 1)
 
-# No trigger: Task Scheduler will run this only when started manually.
-$task = New-ScheduledTask -Action $action -Principal $principal -Settings $settings -Description 'DLNA proxy (manual start)'
-if ($PSCmdlet.ShouldProcess($TaskName, 'Register manual scheduled task')) {
-    Register-ScheduledTask -TaskName $TaskName -TaskPath '\' -InputObject $task -ErrorAction Stop | Out-Null
-    Write-Output "Registered manual scheduled task '$TaskName' for $user."
+$task = New-ScheduledTask -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Description 'DLNA proxy (starts one minute after sign-in)'
+if ($PSCmdlet.ShouldProcess($TaskName, 'Register delayed sign-in task')) {
+    $registerOptions = @{
+        TaskName = $TaskName
+        TaskPath = '\'
+        InputObject = $task
+        ErrorAction = 'Stop'
+    }
+    if ($Force) {
+        $registerOptions.Force = $true
+    }
+    Register-ScheduledTask @registerOptions | Out-Null
+    Write-Output "Registered delayed sign-in task '$TaskName' for $user."
 }

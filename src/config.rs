@@ -172,7 +172,7 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
     })
 }
 
-pub fn sockaddr_from_url(url: &Url) -> Result<SocketAddr> {
+pub fn sockaddrs_from_url(url: &Url) -> Result<Vec<SocketAddr>> {
     let host = url
         .host()
         .ok_or_else(|| anyhow!("URL has no host: {}", url))?;
@@ -188,8 +188,15 @@ pub fn sockaddr_from_url(url: &Url) -> Result<SocketAddr> {
         .with_context(|| format!("Couldn't resolve or build socket address from URL: {}", url))?
         .collect();
 
-    addresses
-        .first()
-        .copied()
-        .ok_or_else(|| anyhow!("No valid socket address resolved for URL: {}", url))
+    let mut addresses = addresses;
+    // Prefer IPv4 for hostnames that resolve to both families. This is useful
+    // for local services whose IPv6 result is only a link-local adapter address.
+    addresses.sort_by_key(SocketAddr::is_ipv6);
+    addresses.dedup();
+
+    if addresses.is_empty() {
+        return Err(anyhow!("No valid socket address resolved for URL: {}", url));
+    }
+
+    Ok(addresses)
 }

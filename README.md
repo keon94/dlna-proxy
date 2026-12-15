@@ -68,8 +68,10 @@ Download the latest binary from [Releases](https://github.com/fenio/dlna-proxy/r
 Or build from source:
 
 ```bash
-cargo build --release
+make build-linux
 ```
+
+`make build-windows` cross-builds the 64-bit Windows GNU executable and registers the Windows scheduled task to use that executable. It expects a local `config.toml`; from WSL, it invokes Windows PowerShell after the build. You can set `WINDOWS_TARGET` or `CONFIG` to override the defaults.
 
 ## Usage
 
@@ -159,20 +161,22 @@ dlna-proxy -c /path/to/config.toml
 
 ### Windows scheduled task
 
-To run the proxy as a manually started background task on Windows, first copy `config.toml.example` to a local TOML file and edit its values. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
+The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the freshly built executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` from WSL. The target updates the existing `DLNA Proxy` task to use the new executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
 
-Run the installer from PowerShell with paths to the Windows executable and the config file:
+To register manually from PowerShell instead:
 
 ```powershell
-Copy-Item .\config.toml.example .\dlnaproxy.toml
-# Edit dlnaproxy.toml before installing the task.
-.\install-windows-task.ps1 -ExecutablePath .\dlna-proxy.exe -ConfigPath .\dlnaproxy.toml
+Copy-Item .\config.toml.example .\config.toml
+# Edit config.toml before installing the task.
+.\install-windows-task.ps1
 Start-ScheduledTask -TaskName 'DLNA Proxy'
 Get-ScheduledTask -TaskName 'DLNA Proxy'
 Stop-ScheduledTask -TaskName 'DLNA Proxy'
 ```
 
-The task has no trigger, so it does not start at boot or login. It runs as the user who installs it, even when that user is signed out, and does not store a password. Keep the executable and config on local disks at their registered paths; this passwordless task account cannot use authenticated network shares. Run the installer with a different task name if you need a second instance. To remove the task, run `Unregister-ScheduledTask -TaskName 'DLNA Proxy'`. Run the executable directly with `-c` when you need its console logs.
+The installer defaults to `config.toml` and `target\x86_64-pc-windows-gnu\release\dlna-proxy.exe`, both relative to the script directory. Pass `-ConfigPath` and `-ExecutablePath` only when using different locations.
+
+The task runs as the user who installs it, even when that user is signed out, and does not store a password. Keep the executable and config on local disks at their registered paths; this passwordless task account cannot use authenticated network shares. Run the installer with a different task name if you need a second instance. To remove the task, run `Unregister-ScheduledTask -TaskName 'DLNA Proxy'`. Run the executable directly with `-c` when you need its console logs.
 
 Example config (`config.toml.example`):
 

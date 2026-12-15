@@ -8,7 +8,7 @@ use config::Config;
 
 use reqwest::Url;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{ArgAction, Parser};
 use log::{debug, trace};
 use ssdp::main_task;
@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
 
     let config = Config::try_from(args)?;
 
-    init_logging(config.verbose);
+    init_logging(config.verbose)?;
 
     println!("dlna-proxy v{}", VERSION);
 
@@ -86,7 +86,9 @@ async fn main() -> Result<()> {
     let mut url = config.description_url;
 
     let _tcp_proxy_thread = if let Some(proxy_addr) = config.proxy {
-        let server_addr = config::sockaddr_from_url(&url)?;
+        let server_addrs = config::sockaddrs_from_url(&url)?;
+        let server_addr = server_addrs[0];
+        trace!(target: "dlnaproxy", "Resolved origin addresses: {:?}", server_addrs);
 
         url.set_ip_host(proxy_addr.ip()).unwrap();
         url.set_port(Some(proxy_addr.port())).unwrap();
@@ -94,7 +96,7 @@ async fn main() -> Result<()> {
         let proxy = TCPProxy::new(
             config.proxy_timeout,
             config.stream_timeout,
-            server_addr,
+            server_addrs,
             proxy_addr,
             config.name_override,
         );
@@ -125,8 +127,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn init_logging(verbosity: log::LevelFilter) -> log::LevelFilter {
-    fern::Dispatch::new().
+fn init_logging(verbosity: log::LevelFilter) -> Result<()> {
+    let dispatcher = fern::Dispatch::new().
         format(|out, message, record| {
             out.finish(format_args!(
                 "{}[{}][{}] {}",
@@ -139,10 +141,25 @@ fn init_logging(verbosity: log::LevelFilter) -> log::LevelFilter {
         // by default only accept warning messages from libraries so we don't spam
         level(log::LevelFilter::Warn).
         // but accept Info and Debug and Trace for our app.
-        level_for("dlnaproxy", verbosity).
-        chain(std::io::stdout()).
-        apply().
-            expect("Failed to configure logging.");
+        level_for("dlnaproxy", verbosity);
 
-    verbosity
+    #[cfg(windows)]
+    let (dispatcher, log_path) = {
+        let log_path = std::env::current_exe()
+            .context("Could not locate executable for Windows log file")?
+            .with_extension("log");
+        let log_file = fern::log_file(&log_path)
+            .with_context(|| format!("Could not open log file {}", log_path.display()))?;
+        (dispatcher.chain(log_file), log_path)
+    };
+
+    dispatcher
+        .chain(std::io::stdout())
+        .apply()
+        .context("Failed to configure logging")?;
+
+    #[cfg(windows)]
+    log::info!(target: "dlnaproxy", "Writing logs to {}", log_path.display());
+
+    Ok(())
 }
