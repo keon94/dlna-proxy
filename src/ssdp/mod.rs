@@ -38,6 +38,9 @@ pub static BROADCAST_ADDRESS: (Ipv4Addr, u16) = (Ipv4Addr::new(0, 0, 0, 0), 0);
 
 pub static SSDP_ADDRESS: (Ipv4Addr, u16) = (Ipv4Addr::new(239, 255, 255, 250), 1900);
 
+/// Longest time to wait for the whole description, from connecting to the last byte
+const DESCRIPTION_TIMEOUT: Duration = Duration::from_secs(15);
+
 pub struct SSDPManager {
     broadcast_period: Duration,
     listen_socket: Arc<UdpSocket>,
@@ -55,7 +58,7 @@ impl SSDPManager {
         multicast_interface: Ipv4Addr,
         tls: ClientConfig,
     ) -> Result<Self> {
-        let mut http_client = reqwest::Client::builder().tls_backend_preconfigured(tls);
+        let mut http_client = http_client_builder(DESCRIPTION_TIMEOUT).tls_backend_preconfigured(tls);
 
         if let Some(timeout) = connect_timeout {
             http_client = http_client.connect_timeout(timeout);
@@ -232,9 +235,31 @@ async fn ssdp_sockets(
     Ok((Arc::new(listen_socket), Arc::new(broadcast_socket)))
 }
 
+/// Announcements and search replies wait for the description, so a request must never hang.
+/// A connection can die silently, e.g. when the computer sleeps.
+fn http_client_builder(timeout: Duration) -> reqwest::ClientBuilder {
+    reqwest::Client::builder().timeout(timeout)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn description_request_gives_up_on_a_silent_server() {
+        // Accepts connections, but never answers
+        let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/", server.local_addr().unwrap());
+        let client = http_client_builder(Duration::from_millis(200))
+            .tls_backend_preconfigured(crate::origin::tls_client_config().unwrap())
+            .build()
+            .unwrap();
+
+        let result = tokio::time::timeout(Duration::from_secs(5), client.get(url).send())
+            .await
+            .expect("request hung");
+        assert!(result.unwrap_err().is_timeout());
+    }
 
     #[test]
     fn proxy_address_selects_multicast_interface() {
