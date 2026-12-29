@@ -86,7 +86,7 @@ pub async fn listen_task(
                 info!(target: "dlnaproxy", "Responding to M-SEARCH request (ST: {st}) from {sender}.", st=header, sender=src_addr);
 
                 if let Err(msg) = ssdp_helper.send_ok(&response_socket, src_addr).await {
-                    warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {}", msg);
+                    warn!(target: "dlnaproxy", "Couldn't send ssdp:ok: {:#}", msg);
                 } else {
                     info!(target: "dlnaproxy", "Sent ssdp:ok on local SSDP channel!");
                 }

@@ -2,12 +2,15 @@ use log::{debug, error, info, trace, warn};
 
 use std::{net::SocketAddr, sync::Arc, time::Duration};
 use tokio::{
-    io::{self, AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
     task::JoinHandle,
     time::timeout,
 };
+
+use crate::origin::{replace_url_base, HttpsOrigin, Origin};
+use crate::request::{forward_requests, RequestPolicy};
 
 //Adapted from https://github.com/hishboy/rust-tcp-proxy/
 
@@ -32,19 +35,26 @@ pub struct TCPProxy {
     connect_timeout: Duration,
     stream_timeout: Duration,
     origin_addrs: Vec<SocketAddr>,
+    https: Option<HttpsOrigin>,
+    policy: RequestPolicy,
     rewriter: Arc<BodyRewriter>,
 }
 
 /// Rewrites text response bodies: origin URLs -> proxy URLs, plus optional friendlyName change.
 struct BodyRewriter {
-    origin_url_base: String,
+    origin_url_bases: Vec<String>,
     proxy_url_base: String,
     name_override: Option<NameOverride>,
 }
 
 impl BodyRewriter {
     fn rewrite(&self, body: &str) -> String {
-        let body = body.replace(&self.origin_url_base, &self.proxy_url_base);
+        let body = self
+            .origin_url_bases
+            .iter()
+            .fold(body.to_string(), |body, base| {
+                replace_url_base(&body, base, &self.proxy_url_base)
+            });
 
         match &self.name_override {
             Some(name_override) => rewrite_friendly_name(&body, name_override),
@@ -58,20 +68,25 @@ impl TCPProxy {
         connect_timeout: Duration,
         stream_timeout: Duration,
         origin_addrs: Vec<SocketAddr>,
+        origin: Origin,
         proxy_addr: SocketAddr,
         name_override: Option<NameOverride>,
+        allow_path: Option<String>,
     ) -> Self {
-        let origin_addr = origin_addrs[0];
-        // Create URL bases for rewriting (e.g., "http://192.168.1.41:55555" -> "http://192.168.1.52:8100")
-        let origin_url_base = format!("http://{}:{}", origin_addr.ip(), origin_addr.port());
-        let proxy_url_base = format!("http://{}:{}", proxy_addr.ip(), proxy_addr.port());
+        // Base for rewritten URLs (e.g., "http://192.168.1.41:55555" -> "http://192.168.1.52:8100")
+        let proxy_url_base = format!("http://{}", proxy_addr);
 
         TCPProxy {
             connect_timeout,
             stream_timeout,
             origin_addrs,
+            policy: RequestPolicy {
+                host_header: origin.https.as_ref().map(|https| https.host_header.clone()),
+                allow_path,
+            },
+            https: origin.https,
             rewriter: Arc::new(BodyRewriter {
-                origin_url_base,
+                origin_url_bases: origin.url_bases,
                 proxy_url_base,
                 name_override,
             }),
@@ -84,17 +99,22 @@ impl TCPProxy {
             e
         })?;
 
-        info!(target: "dlnaproxy", "Proxying TCP connections from {} to {} (with URL rewriting)", from, to);
+        info!(target: "dlnaproxy", "Proxying TCP connections from {} to {} ({}, with URL rewriting)", from, to,
+              if self.https.is_some() { "HTTPS" } else { "HTTP" });
 
         let connect_timeout = self.connect_timeout;
         let stream_timeout = self.stream_timeout;
         let origin_addrs = self.origin_addrs;
+        let https = self.https;
+        let policy = self.policy;
         let rewriter = self.rewriter;
 
         Ok(tokio::spawn(async move {
             listen_loop(
                 listener,
                 origin_addrs,
+                https,
+                policy,
                 connect_timeout,
                 stream_timeout,
                 rewriter,
@@ -107,6 +127,8 @@ impl TCPProxy {
 async fn listen_loop(
     listener: TcpListener,
     origin_addrs: Vec<SocketAddr>,
+    https: Option<HttpsOrigin>,
+    policy: RequestPolicy,
     connect_timeout: Duration,
     _stream_timeout: Duration,
     rewriter: Arc<BodyRewriter>,
@@ -143,10 +165,28 @@ async fn listen_loop(
         };
 
         let rewriter = rewriter.clone();
+        let https = https.clone();
+        let policy = policy.clone();
 
         // Spawn handler task - permit is moved in and released when task completes
         tokio::spawn(async move {
-            handle_conn(proxied_stream, to_stream, peer_addr, rewriter).await;
+            match https {
+                None => {
+                    let (origin_read, origin_write) = to_stream.into_split();
+                    handle_conn(proxied_stream, origin_read, origin_write, peer_addr, policy, rewriter)
+                        .await;
+                }
+                Some(https) => match connect_tls(&https, to_stream, connect_timeout).await {
+                    Ok(tls_stream) => {
+                        let (origin_read, origin_write) = io::split(tls_stream);
+                        handle_conn(proxied_stream, origin_read, origin_write, peer_addr, policy, rewriter)
+                            .await;
+                    }
+                    Err(e) => {
+                        warn!(target: "dlnaproxy", "TLS connection to origin {} failed: {}", https.host_header, e)
+                    }
+                },
+            }
             drop(permit); // Explicitly release permit when connection closes
         });
 
@@ -178,29 +218,56 @@ async fn connect_to_origin(
     }))
 }
 
-async fn handle_conn(
+async fn connect_tls(
+    https: &HttpsOrigin,
+    stream: TcpStream,
+    handshake_timeout: Duration,
+) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
+    let handshake = https.connector.connect(https.server_name.clone(), stream);
+    timeout(handshake_timeout, handshake)
+        .await
+        .unwrap_or_else(|_| Err(io::Error::new(io::ErrorKind::TimedOut, "handshake timed out")))
+}
+
+async fn handle_conn<R, W>(
     client_stream: TcpStream,
-    origin_stream: TcpStream,
+    origin_read: R,
+    origin_write: W,
     peer_addr: SocketAddr,
+    policy: RequestPolicy,
     rewriter: Arc<BodyRewriter>,
-) {
+) where
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
+{
     // Split streams for bidirectional communication
     let (client_read, client_write) = client_stream.into_split();
-    let (origin_read, origin_write) = origin_stream.into_split();
 
-    // Client -> Origin: forward requests without modification
+    // Client -> Origin: forward requests, unmodified unless the policy asks for changes
     let peer_addr_copy = peer_addr;
     let client_to_origin = tokio::spawn(async move {
         let mut client_read = client_read;
         let mut origin_write = origin_write;
-        match tokio::io::copy(&mut client_read, &mut origin_write).await {
-            Ok(bytes) => {
-                trace!(target: "dlnaproxy", "Copied {} bytes client->origin for {}", bytes, peer_addr_copy)
+
+        let result = if policy.is_pass_through() {
+            io::copy(&mut client_read, &mut origin_write).await.map(|_| ())
+        } else {
+            forward_requests(BufReader::new(client_read), &mut origin_write, &policy).await
+        };
+        match result {
+            Ok(()) => {
+                trace!(target: "dlnaproxy", "Client->origin finished for {}", peer_addr_copy)
+            }
+            Err(e) if matches!(e.kind(), io::ErrorKind::PermissionDenied | io::ErrorKind::InvalidData) => {
+                warn!(target: "dlnaproxy", "Refused a request from {}: {}", peer_addr_copy, e)
             }
             Err(e) => {
                 trace!(target: "dlnaproxy", "Copy client->origin ended for {}: {}", peer_addr_copy, e)
             }
         }
+
+        // Tell the origin we are done, so that it closes its side as well
+        let _ = origin_write.shutdown().await;
     });
 
     // Origin -> Client: rewrite URLs in responses
@@ -276,8 +343,8 @@ fn should_rewrite_content(headers: &str) -> bool {
 }
 
 /// Proxy HTTP responses from origin to client, rewriting URLs in the body
-async fn proxy_response_with_rewrite(
-    origin_read: tokio::net::tcp::OwnedReadHalf,
+async fn proxy_response_with_rewrite<R: AsyncRead + Unpin>(
+    origin_read: R,
     mut client_write: tokio::net::tcp::OwnedWriteHalf,
     rewriter: &BodyRewriter,
     peer_addr: SocketAddr,
@@ -344,6 +411,13 @@ async fn proxy_response_with_rewrite(
 
         // Check if this is text/XML content that needs URL rewriting
         let needs_rewrite = should_rewrite_content(&headers_str);
+
+        // Interim (1xx), 204 and 304 responses never have a body; the next response follows
+        if has_no_body(&status_line) {
+            client_write.write_all(&header_buf).await?;
+            client_write.flush().await?;
+            continue;
+        }
 
         // Handle responses without Content-Length and not chunked
         // This is typically a streaming response - read until connection close
@@ -434,8 +508,20 @@ async fn proxy_response_with_rewrite(
     }
 }
 
+/// Whether this status means the response ends with its headers
+fn has_no_body(status_line: &str) -> bool {
+    status_line
+        .split_ascii_whitespace()
+        .nth(1)
+        .is_some_and(|status| match status {
+            "204" | "304" => true,
+            "101" => false, // the connection continues in another protocol
+            _ => status.len() == 3 && status.starts_with('1'),
+        })
+}
+
 /// Pass through chunked data without buffering the entire body
-async fn pass_through_chunked<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
+pub(crate) async fn pass_through_chunked<R, W>(reader: &mut R, writer: &mut W) -> io::Result<()>
 where
     R: AsyncBufReadExt + Unpin,
     W: AsyncWriteExt + Unpin,
@@ -1047,7 +1133,7 @@ mod tests {
     #[test]
     fn test_body_rewriter_urls_and_name() {
         let rewriter = BodyRewriter {
-            origin_url_base: "http://192.168.1.41:55555".into(),
+            origin_url_bases: vec!["http://192.168.1.41:55555".into()],
             proxy_url_base: "http://192.168.1.52:8100".into(),
             name_override: Some(NameOverride::Suffix("(DadHouse)".into())),
         };
@@ -1056,5 +1142,144 @@ mod tests {
             rewriter.rewrite(body),
             "<URLBase>http://192.168.1.52:8100/</URLBase><friendlyName>hub (DadHouse)</friendlyName>"
         );
+    }
+
+    #[test]
+    fn test_has_no_body() {
+        for status in ["100", "103", "204", "304"] {
+            assert!(has_no_body(&format!("HTTP/1.1 {status} X")), "{status}");
+        }
+        for status in ["101", "200", "206", "302", "1"] {
+            assert!(!has_no_body(&format!("HTTP/1.1 {status} X")), "{status}");
+        }
+        assert!(!has_no_body(""));
+    }
+
+    // ============================================
+    // Whole relay against an HTTPS origin
+    // ============================================
+
+    /// Start an HTTPS origin that answers every request with a link to itself and the request
+    /// head it received. Returns the relay's address.
+    async fn relay_to_https_origin(trusted: bool) -> SocketAddr {
+        use tokio_rustls::rustls::{
+            crypto::ring, pki_types::PrivatePkcs8KeyDer, RootCertStore, ServerConfig,
+        };
+
+        let certified = rcgen::generate_simple_self_signed(["localhost".to_string()]).unwrap();
+        let cert = certified.cert.der().clone();
+        let key = PrivatePkcs8KeyDer::from(certified.signing_key.serialize_der());
+
+        let server = ServerConfig::builder_with_provider(Arc::new(ring::default_provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert.clone()], key.into())
+            .unwrap();
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = listener.local_addr().unwrap();
+
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let Ok(stream) = acceptor.accept(stream).await else {
+                    continue;
+                };
+                tokio::spawn(async move {
+                    let mut stream = BufReader::new(stream);
+                    loop {
+                        let mut head = String::new();
+                        while !head.ends_with("\r\n\r\n") {
+                            if stream.read_line(&mut head).await.unwrap_or(0) == 0 {
+                                return;
+                            }
+                        }
+                        let body = format!("http://localhost:{}/next\n{head}", origin_addr.port());
+                        let response = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/xml\r\nContent-Length: {}\r\n\r\n{body}",
+                            body.len()
+                        );
+                        stream.write_all(response.as_bytes()).await.unwrap();
+                        stream.flush().await.unwrap();
+                    }
+                });
+            }
+        });
+
+        let mut tls = crate::origin::tls_client_config().unwrap();
+        if trusted {
+            let mut roots = RootCertStore::empty();
+            roots.add(cert).unwrap();
+            tls = tokio_rustls::rustls::ClientConfig::builder_with_provider(Arc::new(
+                ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        }
+
+        let url = format!("https://localhost:{}/desc.xml", origin_addr.port());
+        let origin = Origin::new(&url.parse().unwrap(), origin_addr, tls).unwrap();
+
+        // Reserve a free port for the relay
+        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let timeout = Duration::from_secs(5);
+        TCPProxy::new(timeout, timeout, vec![origin_addr], origin, relay_addr, None, None)
+            .start(origin_addr, relay_addr)
+            .await
+            .unwrap();
+        relay_addr
+    }
+
+    #[tokio::test]
+    async fn test_https_origin_end_to_end() {
+        let relay = relay_to_https_origin(true).await;
+        let mut client = TcpStream::connect(relay).await.unwrap();
+
+        // Two requests on one connection, the second sent after the first response
+        for path in ["/first", "/second"] {
+            let request = format!("GET {path} HTTP/1.1\r\nHost: {relay}\r\n\r\n");
+            client.write_all(request.as_bytes()).await.unwrap();
+
+            let mut response = String::new();
+            let mut buf = [0u8; 4096];
+            while !response.ends_with("\r\n\r\n") || !response.contains(path) {
+                let read = timeout(Duration::from_secs(5), client.read(&mut buf))
+                    .await
+                    .expect("no response")
+                    .unwrap();
+                assert_ne!(read, 0, "connection closed early: {response}");
+                response.push_str(std::str::from_utf8(&buf[..read]).unwrap());
+            }
+
+            assert!(response.contains(&format!("http://{relay}/next\n")), "{response}");
+            assert!(response.contains("Host: localhost:"), "{response}");
+        }
+
+        // Closing our side ends the connection, rather than leaving it open at the origin
+        client.shutdown().await.unwrap();
+        let mut rest = Vec::new();
+        timeout(Duration::from_secs(5), client.read_to_end(&mut rest))
+            .await
+            .expect("relay kept the connection open")
+            .unwrap();
+        assert!(rest.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_https_origin_with_untrusted_certificate_is_refused() {
+        let relay = relay_to_https_origin(false).await;
+        let mut client = TcpStream::connect(relay).await.unwrap();
+        let _ = client.write_all(b"GET / HTTP/1.1\r\n\r\n").await;
+
+        let mut response = Vec::new();
+        let _ = timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+            .await
+            .expect("relay kept the connection open");
+        assert!(response.is_empty());
     }
 }

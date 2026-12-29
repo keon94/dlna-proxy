@@ -52,7 +52,7 @@ impl InteractiveSSDP {
             .get(&self.remote_desc_url)
             .send()
             .await
-            .context("Failed to get description of remote endpoint.")?;
+            .context("Failed to get description of remote endpoint")?;
 
         let server_ua = endpoint_response
             .headers()

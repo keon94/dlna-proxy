@@ -41,7 +41,7 @@ When the `-p` option is specified, `dlna-proxy` also starts a local TCP proxy. T
 
 The TCP proxy does more than simple port forwarding - it acts as an **HTTP-aware intercepting proxy** that:
 
-1. **Forwards client requests** to the remote DLNA server unchanged
+1. **Forwards client requests** to the remote DLNA server, unchanged unless HTTPS or `allow_path` is in use
 2. **Intercepts HTTP responses** from the server
 3. **Rewrites URLs in response bodies** on the fly, replacing the remote server's address with the local proxy address
 4. **Adjusts Content-Length headers** when URL rewriting changes the response size
@@ -101,6 +101,28 @@ $finder = New-Object -ComObject UPnP.UPnPDeviceFinder
 $finder.FindByType('upnp:rootdevice', 0) | Select-Object FriendlyName,UniqueDeviceName
 ```
 
+### Follow the LAN address
+
+With `auto:PORT` instead of an IP address, `dlna-proxy` finds this machine's address on the local network by itself:
+
+```bash
+dlna-proxy -u http://REMOTE_SERVER:8200/rootDesc.xml -p auto:8200 -vv
+```
+
+It picks an Ethernet or Wi-Fi adapter that has a gateway, which leaves out VPN tunnels and the internal networks of WSL, Hyper-V and Docker. When the operating system reports that the address changed, the proxy and the announcements move to the new one. Without a network, it waits for one. If the machine is on several networks at once, name the address yourself.
+
+### HTTPS servers
+
+The description URL can use `https://`. Clients still talk plain HTTP to `dlna-proxy` in proxy mode, and `dlna-proxy` talks HTTPS to the server:
+
+```bash
+dlna-proxy -u https://media.example.com/dlna/description.xml -p auto:8200 --allow-path /dlna/ -vv
+```
+
+The server's certificate must be valid and issued by a public certificate authority; self-signed certificates are refused. In proxy mode, requests carry the server's own host name, and both `http://` and `https://` links to it are rewritten, so it works with a name-based reverse proxy.
+
+Everything that host serves becomes reachable from your LAN through `dlna-proxy`. If it hosts more than the DLNA server, limit the proxy to the right path with `--allow-path`.
+
 ### Change the announced name
 
 In proxy mode, you can change the name that clients display for the server (the `friendlyName` from its device description). This is handy when the same server is also known on another network, or you want to tell it apart:
@@ -137,7 +159,10 @@ Options:
   -u, --description-url <URL>          URL pointing to the remote DLNA server's root XML description
   -d, --interval <DURATION>            Interval at which we will check the remote server's presence
                                        and broadcast on its behalf, in seconds (default: 895)
-  -p, --proxy <IP:PORT>                IP address & port where to bind proxy
+  -p, --proxy <IP:PORT|auto:PORT>      Address where to bind proxy. "auto:PORT" uses this machine's
+                                       LAN address and follows it when it changes
+      --allow-path <PREFIX>            Only relay requests for paths starting with this prefix
+                                       (requires --proxy)
   -i, --iface <IFACE>                  Network interface on which to broadcast (Linux/Android only; requires root or CAP_NET_RAW)
   -w, --wait [<SECONDS>]               Wait for remote server to become available at startup.
                                        Retries every SECONDS (default: 30)
@@ -161,7 +186,7 @@ dlna-proxy -c /path/to/config.toml
 
 ### Windows scheduled task
 
-The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` followed by `make windows-task` from WSL. The task command updates the existing `DLNA Proxy` task to use the executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; a concrete IPv4 `proxy` address selects the SSDP interface.
+The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` followed by `make windows-task` from WSL. The task command updates the existing `DLNA Proxy` task to use the executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; the `proxy` address (a concrete IPv4 address or `auto:PORT`) selects the SSDP interface.
 
 To register manually from PowerShell instead:
 
@@ -191,8 +216,15 @@ period = 895
 # Local IP:PORT where to bind the TCP proxy
 # When set, dlna-proxy will proxy TCP connections to the remote DLNA server
 # and rewrite the description_url to point to this proxy address
+# Use "auto:PORT" to bind to this machine's LAN address and follow it when it changes
 # Optional - if not set, no proxy is started
 #proxy = "192.168.1.50:8200"
+#proxy = "auto:8200"
+
+# Only relay requests for paths starting with this prefix
+# Recommended when the remote host serves more than the DLNA server
+# Only applies when proxy is enabled
+#allow_path = "/dlna/"
 
 # Linux/Android device override for SSDP multicast (not supported on Windows)
 # Requires root or CAP_NET_RAW capability

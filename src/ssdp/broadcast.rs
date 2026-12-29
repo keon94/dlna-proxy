@@ -35,15 +35,21 @@ impl SSDPBroadcast {
 }
 
 pub async fn broadcast_task(broadcaster: Arc<SSDPBroadcast>, period: Duration) {
-    let _handle = tokio::spawn(shutdown_handler(broadcaster.clone()));
+    // The shutdown handler ends the process itself
+    tokio::join!(
+        shutdown_handler(broadcaster.clone()),
+        broadcast_loop(broadcaster, period),
+    );
+}
 
+async fn broadcast_loop(broadcaster: Arc<SSDPBroadcast>, period: Duration) {
     debug!(target: "dlnaproxy", "About to schedule broadcast every {}s", period.as_secs());
 
     let mut interval = time::interval(period);
 
     loop {
         if let Err(msg) = broadcaster.do_ssdp_alive().await {
-            warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {}. Will retry next interval.", msg);
+            warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {:#}. Will retry next interval.", msg);
             // Continue instead of break - origin may come back online
         } else {
             info!(target: "dlnaproxy", "Broadcasted on local SSDP channel!");
@@ -54,7 +60,7 @@ pub async fn broadcast_task(broadcaster: Arc<SSDPBroadcast>, period: Duration) {
 }
 
 /// Waits for a shutdown signal (SIGINT or SIGTERM on Unix, Ctrl+C on Windows)
-async fn wait_for_shutdown_signal() -> Result<&'static str> {
+pub async fn wait_for_shutdown_signal() -> Result<&'static str> {
     #[cfg(unix)]
     {
         let mut sigterm = unix_signal(SignalKind::terminate())
@@ -79,7 +85,7 @@ async fn wait_for_shutdown_signal() -> Result<&'static str> {
     }
 }
 
-pub async fn shutdown_handler(broadcaster: Arc<SSDPBroadcast>) -> Result<()> {
+async fn shutdown_handler(broadcaster: Arc<SSDPBroadcast>) {
     debug!(target:"dlnaproxy", "Shutdown handler waiting for SIGINT/SIGTERM...");
 
     let signal_name = match wait_for_shutdown_signal().await {
@@ -101,7 +107,7 @@ pub async fn shutdown_handler(broadcaster: Arc<SSDPBroadcast>) -> Result<()> {
     let byebye_future = helper.send_byebye(&socket, SSDP_ADDRESS);
     match time::timeout(Duration::from_secs(2), byebye_future).await {
         Ok(Ok(())) => {}
-        Ok(Err(msg)) => warn!(target: "dlnaproxy", "Failed to send ssdp:byebye: {}", msg),
+        Ok(Err(msg)) => warn!(target: "dlnaproxy", "Failed to send ssdp:byebye: {:#}", msg),
         Err(_) => warn!(target: "dlnaproxy", "Timeout sending ssdp:byebye"),
     }
 

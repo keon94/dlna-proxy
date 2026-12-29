@@ -7,6 +7,7 @@ use std::{
 use tokio::net::UdpSocket;
 
 use anyhow::{Context, Result};
+use tokio_rustls::rustls::ClientConfig;
 
 use log::{info, warn};
 
@@ -52,8 +53,9 @@ impl SSDPManager {
         connect_timeout: Option<Duration>,
         broadcast_iface: Option<String>,
         multicast_interface: Ipv4Addr,
+        tls: ClientConfig,
     ) -> Result<Self> {
-        let mut http_client = reqwest::Client::builder();
+        let mut http_client = reqwest::Client::builder().tls_backend_preconfigured(tls);
 
         if let Some(timeout) = connect_timeout {
             http_client = http_client.connect_timeout(timeout);
@@ -287,11 +289,9 @@ pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {
         .send_byebye(&ssdp.broadcast_socket, SSDP_ADDRESS)
         .await
     {
-        warn!(target: "dlnaproxy", "Failed to send initial ssdp:byebye: {}", e);
+        warn!(target: "dlnaproxy", "Failed to send initial ssdp:byebye: {:#}", e);
     }
 
-    let _broadcast_handle =
-        tokio::task::spawn(broadcast_task(ssdp.broadcaster, ssdp.broadcast_period));
 
     // On Windows, keep port 1900 for multicast reception only. Sending unicast
     // replies from the ephemeral socket avoids sharing unicast traffic on port 1900.
@@ -300,13 +300,15 @@ pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {
     #[cfg(not(target_os = "windows"))]
     let response_socket = ssdp.listen_socket.clone();
 
-    let _listener_handle = tokio::task::spawn(listen_task(
-        ssdp.listen_socket,
-        response_socket,
-        ssdp.interactive_ssdp.clone(),
-    ));
-
-    let _ = _listener_handle.await;
+    // Run both here rather than in spawned tasks, so that they stop along with this one
+    tokio::join!(
+        broadcast_task(ssdp.broadcaster, ssdp.broadcast_period),
+        listen_task(
+            ssdp.listen_socket,
+            response_socket,
+            ssdp.interactive_ssdp.clone(),
+        ),
+    );
 
     Ok(())
 }

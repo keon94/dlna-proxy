@@ -12,8 +12,15 @@ period = 895
 # Local IP:PORT where to bind the TCP proxy
 # When set, dlna-proxy will proxy TCP connections to the remote DLNA server
 # and rewrite the description_url to point to this proxy address
+# Use "auto:PORT" to bind to this machine's LAN address and follow it when it changes
 # Optional - if not set, no proxy is started
 #proxy = "192.168.1.50:8200"
+#proxy = "auto:8200"
+
+# Only relay requests for paths starting with this prefix
+# Recommended when the remote host serves more than the DLNA server
+# Only applies when proxy is enabled
+#allow_path = "/dlna/"
 
 # Linux/Android device override for SSDP multicast (not supported on Windows)
 # Requires root or CAP_NET_RAW capability

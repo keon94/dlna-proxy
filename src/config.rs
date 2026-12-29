@@ -8,6 +8,7 @@ use std::{
 use reqwest::Url;
 use serde::Deserialize;
 
+use crate::lan::ProxyAddress;
 use crate::tcp_proxy::NameOverride;
 use crate::CommandLineConf;
 
@@ -16,6 +17,7 @@ struct RawConfig {
     description_url: Option<String>,
     period: Option<u64>,
     proxy: Option<String>,
+    allow_path: Option<String>,
     verbose: Option<u8>,
     iface: Option<String>,
     wait: Option<u64>,
@@ -29,7 +31,8 @@ struct RawConfig {
 pub struct Config {
     pub description_url: Url,
     pub period: time::Duration,
-    pub proxy: Option<SocketAddr>,
+    pub proxy: Option<ProxyAddress>,
+    pub allow_path: Option<String>,
     pub broadcast_iface: Option<String>,
     pub verbose: log::LevelFilter,
     pub wait: Option<time::Duration>,
@@ -58,6 +61,7 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
         description_url,
         period,
         proxy,
+        allow_path,
         broadcast_iface,
         verbose,
         wait,
@@ -77,7 +81,7 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
 
         let period = raw_config.period;
 
-        let proxy: Option<SocketAddr> = raw_config
+        let proxy: Option<ProxyAddress> = raw_config
             .proxy
             .as_deref()
             .map(str::parse)
@@ -88,6 +92,7 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
             desc_url,
             period,
             proxy,
+            raw_config.allow_path,
             raw_config.iface,
             raw_config.verbose,
             raw_config.wait,
@@ -103,6 +108,7 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
                 .ok_or(anyhow!("Missing description URL"))?,
             args.interval,
             args.proxy,
+            args.allow_path,
             args.iface,
             Some(args.verbose),
             args.wait,
@@ -158,9 +164,23 @@ fn get_config(args: CommandLineConf) -> Result<Config> {
         }
     }
 
+    if let Some(prefix) = &allow_path {
+        if !prefix.starts_with('/') {
+            return Err(anyhow!("'allow_path' must start with '/'"));
+        }
+        if proxy.is_none() {
+            return Err(anyhow!("'allow_path' requires proxy mode ('proxy' / -p)"));
+        }
+        // Otherwise we would refuse our own requests as well
+        if !description_url.path().starts_with(prefix.as_str()) {
+            return Err(anyhow!("'allow_path' does not cover the description URL"));
+        }
+    }
+
     Ok(Config {
         description_url,
         proxy,
+        allow_path,
         period,
         broadcast_iface,
         verbose,
