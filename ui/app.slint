@@ -1,0 +1,272 @@
+import { Button, CheckBox, ComboBox, LineEdit, Palette, ScrollView, TabWidget, TextEdit } from "std-widgets.slint";
+
+export enum RelayState { stopped, waiting, running }
+
+/// The settings as shown in the window. Numbers are text, so that they can be left empty.
+export struct Form {
+    description-url: string,
+    name: string,
+    name-suffix: string,
+    // Index into the "Relay on" list
+    address-mode: int,
+    fixed-ip: string,
+    port: string,
+    allow-path: string,
+    period: string,
+    connect-timeout: string,
+    proxy-timeout: string,
+    iface: string,
+    log-level: int,
+}
+
+component Label inherits Text {
+    vertical-alignment: center;
+    horizontal-stretch: 0;
+}
+
+component Hint inherits Text {
+    color: Palette.foreground.transparentize(35%);
+    font-size: 12px;
+    wrap: word-wrap;
+}
+
+component Page inherits ScrollView {
+    slot-padding := VerticalLayout {
+        padding: 16px;
+        spacing: 12px;
+        alignment: start;
+        @children
+    }
+}
+
+export component MainWindow inherits Window {
+    in property <RelayState> state;
+    in property <string> status: "Stopped";
+    in property <string> detail;
+    /// Whether the relay is meant to run, even if it can't right now
+    in property <bool> active;
+    in property <bool> supports-iface;
+    in property <string> log;
+    in-out property <Form> form;
+    in property <Form> saved-form;
+    in-out property <bool> start-at-sign-in;
+    in-out property <string> message;
+    in-out property <bool> message-is-error;
+
+    callback save();
+    callback revert();
+    callback toggle();
+    callback start-at-sign-in-changed(bool);
+
+    title: "DLNA Proxy";
+    icon: @image-url("../assets/dlna-proxy.png");
+    preferred-width: 620px;
+    preferred-height: 600px;
+    min-width: 480px;
+    min-height: 420px;
+
+    VerticalLayout {
+        // Status
+        HorizontalLayout {
+            padding: 16px;
+            spacing: 12px;
+
+            VerticalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 14px;
+                    height: 14px;
+                    border-radius: 7px;
+                    background: root.state == RelayState.running ? #22a559
+                        : root.state == RelayState.waiting ? #f0a020 : #8a8f98;
+                }
+            }
+
+            VerticalLayout {
+                horizontal-stretch: 1;
+                alignment: center;
+                spacing: 2px;
+                Text {
+                    text: root.status;
+                    font-size: 18px;
+                    font-weight: 600;
+                }
+                Hint {
+                    text: root.detail;
+                }
+            }
+
+            VerticalLayout {
+                alignment: center;
+                Button {
+                    text: root.active ? "Stop" : "Start";
+                    clicked => { root.toggle(); }
+                }
+            }
+        }
+
+        TabWidget {
+            vertical-stretch: 1;
+
+            Tab {
+                title: "Settings";
+                Page {
+                    Label { text: "Server's description URL"; }
+                    LineEdit {
+                        text <=> root.form.description-url;
+                        placeholder-text: "https://media.example.com/dlna/description.xml";
+                    }
+
+                    Label { text: "Name shown on the TV"; }
+                    LineEdit {
+                        text <=> root.form.name;
+                        placeholder-text: "Same as the server";
+                        enabled: root.form.address-mode != 2;
+                    }
+
+                    Label { text: "Relay on"; }
+                    HorizontalLayout {
+                        spacing: 8px;
+                        ComboBox {
+                            model: ["This computer's network", "A fixed address", "Nothing, only announce the server"];
+                            current-index <=> root.form.address-mode;
+                        }
+                        if root.form.address-mode == 1: LineEdit {
+                            text <=> root.form.fixed-ip;
+                            placeholder-text: "192.168.1.50";
+                        }
+                        if root.form.address-mode != 2: Label { text: "Port"; }
+                        if root.form.address-mode != 2: LineEdit {
+                            text <=> root.form.port;
+                            width: 80px;
+                        }
+                    }
+                    Hint {
+                        text: root.form.address-mode == 0 ? "Follows the address when it changes, and ignores VPNs and virtual networks."
+                            : root.form.address-mode == 1 ? "Use this if the computer is on several networks."
+                            : "Devices then have to reach the server directly.";
+                    }
+
+                    Label { text: "Only allow this part of the server"; }
+                    LineEdit {
+                        text <=> root.form.allow-path;
+                        placeholder-text: "Everything, or a path such as /dlna/";
+                        enabled: root.form.address-mode != 2;
+                    }
+                    Hint { text: "Recommended if the server hosts more than your media."; }
+
+                    CheckBox {
+                        text: "Start when I sign in";
+                        checked <=> root.start-at-sign-in;
+                        toggled => { root.start-at-sign-in-changed(self.checked); }
+                    }
+                }
+            }
+
+            Tab {
+                title: "Advanced";
+                Page {
+                    Label { text: "Announce every (seconds)"; }
+                    LineEdit { text <=> root.form.period; placeholder-text: "895"; }
+                    Hint { text: "A short time, such as 10, helps TVs find the server sooner."; }
+
+                    Label { text: "Add to the server's name"; }
+                    LineEdit {
+                        text <=> root.form.name-suffix;
+                        placeholder-text: "Nothing";
+                        enabled: root.form.address-mode != 2;
+                    }
+                    Hint { text: "Instead of replacing the name on the Settings tab."; }
+
+                    Label { text: "Wait for the server's description (seconds)"; }
+                    LineEdit { text <=> root.form.connect-timeout; placeholder-text: "2"; }
+
+                    Label { text: "Wait when connecting for a device (seconds)"; }
+                    LineEdit { text <=> root.form.proxy-timeout; placeholder-text: "10"; }
+
+                    if root.supports-iface: Label { text: "Network adapter"; }
+                    if root.supports-iface: LineEdit { text <=> root.form.iface; placeholder-text: "Chosen automatically"; }
+                    if root.supports-iface: Hint { text: "Needs root or CAP_NET_RAW."; }
+
+                    Label { text: "Log"; }
+                    ComboBox {
+                        model: ["Problems only", "Normal", "Detailed", "Everything"];
+                        current-index <=> root.form.log-level;
+                    }
+                }
+            }
+
+            Tab {
+                title: "Log";
+                VerticalLayout {
+                    padding: 12px;
+                    TextEdit {
+                        text: root.log;
+                        read-only: true;
+                        wrap: no-wrap;
+                    }
+                }
+            }
+        }
+
+        // Save
+        HorizontalLayout {
+            padding: 12px;
+            spacing: 8px;
+
+            Text {
+                horizontal-stretch: 1;
+                vertical-alignment: center;
+                wrap: word-wrap;
+                text: root.message != "" && (root.message-is-error || root.form == root.saved-form) ? root.message
+                    : root.form != root.saved-form && root.active ? "Saving interrupts what is playing." : "";
+                color: root.message != "" && root.message-is-error ? #d43c3c : Palette.foreground.transparentize(35%);
+            }
+            Button {
+                text: "Undo";
+                enabled: root.form != root.saved-form;
+                clicked => { root.revert(); }
+            }
+            Button {
+                text: "Save";
+                primary: true;
+                enabled: root.form != root.saved-form;
+                clicked => { root.save(); }
+            }
+        }
+    }
+}
+
+export component Tray inherits SystemTrayIcon {
+    in property <RelayState> state;
+    in property <string> status: "Stopped";
+    in property <bool> active;
+
+    callback open();
+    callback toggle();
+    callback quit();
+
+    title: "DLNA Proxy";
+    tooltip: "DLNA Proxy: " + root.status;
+    icon: root.state == RelayState.running ? @image-url("../assets/tray-running.png")
+        : root.state == RelayState.waiting ? @image-url("../assets/tray-waiting.png")
+        : @image-url("../assets/tray-stopped.png");
+
+    clicked => { root.open(); }
+
+    Menu {
+        MenuItem {
+            title: "Open";
+            activated => { root.open(); }
+        }
+        MenuItem {
+            title: root.active ? "Stop" : "Start";
+            activated => { root.toggle(); }
+        }
+        MenuSeparator { }
+        MenuItem {
+            title: "Quit";
+            activated => { root.quit(); }
+        }
+    }
+}

@@ -5,7 +5,7 @@ use tokio::{
     io::{self, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
     sync::Semaphore,
-    task::JoinHandle,
+    task::{JoinHandle, JoinSet},
     time::timeout,
 };
 
@@ -134,6 +134,8 @@ async fn listen_loop(
     rewriter: Arc<BodyRewriter>,
 ) {
     let semaphore = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
+    // Owns the connections, so that they end when the proxy is stopped
+    let mut connections = JoinSet::new();
 
     loop {
         let (proxied_stream, peer_addr) = match listener.accept().await {
@@ -143,6 +145,9 @@ async fn listen_loop(
                 continue;
             }
         };
+
+        // Forget the connections that have ended
+        while connections.try_join_next().is_some() {}
 
         // Acquire permit for connection limiting (waits if at capacity)
         let permit = match semaphore.clone().acquire_owned().await {
@@ -169,7 +174,7 @@ async fn listen_loop(
         let policy = policy.clone();
 
         // Spawn handler task - permit is moved in and released when task completes
-        tokio::spawn(async move {
+        connections.spawn(async move {
             match https {
                 None => {
                     let (origin_read, origin_write) = to_stream.into_split();
@@ -245,7 +250,7 @@ async fn handle_conn<R, W>(
 
     // Client -> Origin: forward requests, unmodified unless the policy asks for changes
     let peer_addr_copy = peer_addr;
-    let client_to_origin = tokio::spawn(async move {
+    let client_to_origin = async move {
         let mut client_read = client_read;
         let mut origin_write = origin_write;
 
@@ -268,11 +273,11 @@ async fn handle_conn<R, W>(
 
         // Tell the origin we are done, so that it closes its side as well
         let _ = origin_write.shutdown().await;
-    });
+    };
 
     // Origin -> Client: rewrite URLs in responses
     let peer_addr_copy = peer_addr;
-    let origin_to_client = tokio::spawn(async move {
+    let origin_to_client = async move {
         if let Err(e) = proxy_response_with_rewrite(
             origin_read,
             client_write,
@@ -283,15 +288,10 @@ async fn handle_conn<R, W>(
         {
             trace!(target: "dlnaproxy", "Response proxy ended for {}: {}", peer_addr_copy, e);
         }
-    });
+    };
 
-    // Wait for both directions to complete
-    if let Err(e) = client_to_origin.await {
-        warn!(target: "dlnaproxy", "Client->origin task panicked for {}: {:?}", peer_addr, e);
-    }
-    if let Err(e) = origin_to_client.await {
-        warn!(target: "dlnaproxy", "Origin->client task panicked for {}: {:?}", peer_addr, e);
-    }
+    // Wait for both directions to complete. Not in tasks of their own, which would outlive this one.
+    tokio::join!(client_to_origin, origin_to_client);
 
     trace!(target: "dlnaproxy", "Closed connection with: {}", peer_addr);
 }

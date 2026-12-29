@@ -71,7 +71,32 @@ Or build from source:
 make build-linux
 ```
 
-`make build-windows` cross-builds the 64-bit Windows GNU executable. Run `make windows-task` separately to register or update the Windows scheduled task for that executable. Task registration expects a local `config.toml`; from WSL, it invokes Windows PowerShell. You can set `WINDOWS_TARGET`, `CONFIG`, or `TASK_NAME` to override the defaults.
+`make build-windows` cross-builds the 64-bit Windows GNU executables, including the [desktop app](#desktop-app). Run `make windows-task` separately to register or update the Windows scheduled task for that executable. Task registration expects a local `config.toml`; from WSL, it invokes Windows PowerShell. You can set `WINDOWS_TARGET`, `CONFIG`, or `TASK_NAME` to override the defaults.
+
+## Desktop app
+
+`dlna-proxy-tray` is the same proxy for Windows and Linux desktops, with a tray icon and a window for its settings. The icon is green while the server is being announced, yellow while something is missing (such as the network or the server), and gray when stopped.
+
+- Click the icon to open the window. Its menu starts, stops and quits.
+- Saved settings apply at once. That interrupts what is playing, unless only the log level changed.
+- Closing the window keeps the proxy running. Starting the app again brings the window back.
+- **Start when I sign in** adds it to your own startup programs, without administrator rights.
+
+Settings are kept in a [config file](#config-file), whose comments and layout stay as they are. The log, `dlna-proxy.log`, is next to it. Pass `--config FILE` to use another file, and `--background` to start without the window.
+
+| | Settings |
+|---|---|
+| Windows | `%APPDATA%\dlna-proxy\config.toml` |
+| Linux | `~/.config/dlna-proxy/config.toml` |
+
+GNOME needs an extension to show tray icons, such as AppIndicator. Without one, open the window from the app menu.
+
+A firewall has to let your local network reach UDP port 1900 and the port you chose.
+
+```bash
+make build-windows   # dlna-proxy-tray.exe, from Linux or WSL
+make install-tray    # builds for this Linux user: ~/.local/bin and the app menu
+```
 
 ## Usage
 
@@ -185,6 +210,8 @@ dlna-proxy -c /path/to/config.toml
 ```
 
 ### Windows scheduled task
+
+This runs the command line version in the background. The [desktop app](#desktop-app) is easier to set up; don't use both at once, as they would compete for the port.
 
 The Windows installer registers a task that starts one minute after sign-in. To build and register the task against the executable, first copy `config.toml.example` to `config.toml` and edit its values, then run `make build-windows` followed by `make windows-task` from WSL. The task command updates the existing `DLNA Proxy` task to use the executable. Windows appends logs to `dlna-proxy.log` beside the executable, under `target/x86_64-pc-windows-gnu/release/` for the default build. Set `verbose = 1` in the config to include informational status messages. Use the same config keys as on Linux. Do not set `iface` on Windows; the `proxy` address (a concrete IPv4 address or `auto:PORT`) selects the SSDP interface.
 

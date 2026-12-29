@@ -1,13 +1,10 @@
 use log::{debug, info, warn};
 use tokio::net::UdpSocket;
-use tokio::{signal, time};
-
-#[cfg(unix)]
-use tokio::signal::unix::{signal as unix_signal, SignalKind};
+use tokio::time;
 
 use std::borrow::Borrow as _;
+use std::sync::Arc;
 use std::time::Duration;
-use std::{process, sync::Arc};
 
 use anyhow::Result;
 
@@ -32,86 +29,51 @@ impl SSDPBroadcast {
             .send_alive(self.ssdp_socket.borrow(), SSDP_ADDRESS)
             .await
     }
+
+    /// Tell receivers that the server is going away. Gives up quickly, so stopping stays prompt.
+    pub async fn say_goodbye(&self) {
+        debug!(target: "dlnaproxy", "Stopping, sending ssdp:byebye!");
+
+        let byebye = self.ssdp_helper.send_byebye(&self.ssdp_socket, SSDP_ADDRESS);
+        match time::timeout(Duration::from_secs(2), byebye).await {
+            Ok(Ok(())) => {}
+            Ok(Err(msg)) => warn!(target: "dlnaproxy", "Failed to send ssdp:byebye: {:#}", msg),
+            Err(_) => warn!(target: "dlnaproxy", "Timeout sending ssdp:byebye"),
+        }
+    }
 }
 
-pub async fn broadcast_task(broadcaster: Arc<SSDPBroadcast>, period: Duration) {
-    // The shutdown handler ends the process itself
-    tokio::join!(
-        shutdown_handler(broadcaster.clone()),
-        broadcast_loop(broadcaster, period),
-    );
-}
-
-async fn broadcast_loop(broadcaster: Arc<SSDPBroadcast>, period: Duration) {
+/// Announce the server regularly. `report` gets the result of every announcement.
+pub async fn broadcast_task(
+    broadcaster: &SSDPBroadcast,
+    period: Duration,
+    report: impl Fn(&Result<()>),
+) {
     debug!(target: "dlnaproxy", "About to schedule broadcast every {}s", period.as_secs());
 
     let mut interval = time::interval(period);
+    // How the last announcement went. Only a change is worth more than a debug message.
+    let mut last: Option<Result<(), String>> = None;
 
     loop {
-        if let Err(msg) = broadcaster.do_ssdp_alive().await {
-            warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {:#}. Will retry next interval.", msg);
-            // Continue instead of break - origin may come back online
-        } else {
-            info!(target: "dlnaproxy", "Broadcasted on local SSDP channel!");
+        let result = broadcaster.do_ssdp_alive().await;
+        report(&result);
+
+        let outcome = result.map_err(|e| format!("{e:#}"));
+        let changed = last.as_ref() != Some(&outcome);
+        match &outcome {
+            Ok(()) if changed => {
+                info!(target: "dlnaproxy", "Announcing the server every {}s", period.as_secs())
+            }
+            Ok(()) => debug!(target: "dlnaproxy", "Announced the server"),
+            // Keep going, the origin may come back online
+            Err(e) if changed => {
+                warn!(target: "dlnaproxy", "Couldn't send ssdp:alive: {}. Trying again every {}s.", e, period.as_secs())
+            }
+            Err(e) => debug!(target: "dlnaproxy", "Still couldn't send ssdp:alive: {}", e),
         }
+        last = Some(outcome);
 
         interval.tick().await;
     }
-}
-
-/// Waits for a shutdown signal (SIGINT or SIGTERM on Unix, Ctrl+C on Windows)
-pub async fn wait_for_shutdown_signal() -> Result<&'static str> {
-    #[cfg(unix)]
-    {
-        let mut sigterm = unix_signal(SignalKind::terminate())
-            .map_err(|e| anyhow::anyhow!("Failed to install SIGTERM handler: {}", e))?;
-
-        let signal_name = tokio::select! {
-            result = signal::ctrl_c() => {
-                result.map_err(|e| anyhow::anyhow!("Failed to wait for SIGINT: {}", e))?;
-                "SIGINT"
-            }
-            _ = sigterm.recv() => "SIGTERM",
-        };
-        Ok(signal_name)
-    }
-
-    #[cfg(not(unix))]
-    {
-        signal::ctrl_c()
-            .await
-            .map_err(|e| anyhow::anyhow!("Failed to install Ctrl+C handler: {}", e))?;
-        Ok("Ctrl+C")
-    }
-}
-
-async fn shutdown_handler(broadcaster: Arc<SSDPBroadcast>) {
-    debug!(target:"dlnaproxy", "Shutdown handler waiting for SIGINT/SIGTERM...");
-
-    let signal_name = match wait_for_shutdown_signal().await {
-        Ok(name) => name,
-        Err(e) => {
-            warn!(target: "dlnaproxy", "Failed to set up signal handler: {}. Shutdown handler disabled.", e);
-            // Wait indefinitely since we can't catch signals
-            std::future::pending::<()>().await;
-            unreachable!()
-        }
-    };
-
-    let socket = broadcaster.ssdp_socket.clone();
-    let helper = broadcaster.ssdp_helper.clone();
-
-    debug!(target:"dlnaproxy", "{} received, sending ssdp:byebye!", signal_name);
-
-    // Use a timeout for the byebye message to ensure we exit promptly
-    let byebye_future = helper.send_byebye(&socket, SSDP_ADDRESS);
-    match time::timeout(Duration::from_secs(2), byebye_future).await {
-        Ok(Ok(())) => {}
-        Ok(Err(msg)) => warn!(target: "dlnaproxy", "Failed to send ssdp:byebye: {:#}", msg),
-        Err(_) => warn!(target: "dlnaproxy", "Timeout sending ssdp:byebye"),
-    }
-
-    info!(target: "dlnaproxy", "Exiting!");
-
-    process::exit(0);
 }

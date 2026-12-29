@@ -1,31 +1,19 @@
-mod config;
-mod lan;
-mod origin;
-mod request;
-mod ssdp;
-mod tcp_proxy;
-
-use std::{net::SocketAddr, path::PathBuf, time::Duration};
-
-use config::Config;
-
-use reqwest::Url;
+use std::path::PathBuf;
 
 use anyhow::{Context, Result};
 use clap::{ArgAction, Parser};
-use log::{debug, info, trace, warn};
-use ssdp::main_task;
-use tokio::{task::JoinHandle, time::sleep};
+use log::{info, warn};
+use reqwest::Url;
+use tokio::{signal, sync::watch};
 
-use crate::lan::{LanWatcher, ProxyAddress};
-use crate::origin::Origin;
-use crate::ssdp::{broadcast::wait_for_shutdown_signal, SSDPManager};
-use crate::tcp_proxy::TCPProxy;
+#[cfg(unix)]
+use tokio::signal::unix::{signal as unix_signal, SignalKind};
+
+use dlna_proxy::config::{Config, Settings};
+use dlna_proxy::lan::ProxyAddress;
+use dlna_proxy::relay::{self, Status, StopSignal};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// How long to wait before trying again when the proxy can't start on the current LAN address.
-const RETRY_DELAY: Duration = Duration::from_secs(10);
 
 /// Broadcast ssdp:alive messages on the local network's multicast SSDP channel on behalf of a remote DLNA server.
 #[derive(Parser, Debug)]
@@ -84,115 +72,77 @@ struct CommandLineConf {
     verbose: u8,
 }
 
+impl CommandLineConf {
+    fn into_settings(self) -> Result<Settings> {
+        if let Some(path) = self.config {
+            return Settings::load(&path);
+        }
+        Ok(Settings {
+            description_url: self.description_url.map(String::from),
+            period: self.interval,
+            proxy: self.proxy.map(|address| address.to_string()),
+            allow_path: self.allow_path,
+            verbose: Some(self.verbose),
+            iface: self.iface,
+            wait: self.wait,
+            connect_timeout: self.connect_timeout,
+            proxy_timeout: self.proxy_timeout,
+            stream_timeout: self.stream_timeout,
+            name: self.name,
+            name_suffix: self.name_suffix,
+        })
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let args = CommandLineConf::parse();
-
-    let config = Config::try_from(args)?;
+    let config = Config::try_from(CommandLineConf::parse().into_settings()?)?;
 
     init_logging(config.verbose)?;
 
     println!("dlna-proxy v{}", VERSION);
 
-    match config.proxy {
-        None => run(&config, None).await,
-        Some(ProxyAddress::Fixed(address)) => run(&config, Some(address)).await,
-        Some(ProxyAddress::Lan { port }) => run_on_lan(&config, port).await,
-    }
-}
-
-/// Run on the machine's LAN address, starting over whenever that address changes.
-async fn run_on_lan(config: &Config, port: u16) -> Result<()> {
-    let mut lan = LanWatcher::new().await?;
-
-    loop {
-        let Some(ip) = lan.current() else {
-            info!(target: "dlnaproxy", "No local network found, waiting for one");
-            tokio::select! {
-                _ = lan.changed() => continue,
-                signal = wait_for_shutdown_signal() => return signal.map(|_| ()),
-            }
-        };
-
-        info!(target: "dlnaproxy", "Using LAN address {}", ip);
-        tokio::select! {
-            // The network can need a moment after an address change, e.g. until DNS works
-            result = run(config, Some(SocketAddr::new(ip.into(), port))) => {
-                if let Err(e) = result {
-                    warn!(target: "dlnaproxy", "Couldn't start on {}: {:#}. Retrying in {}s.", ip, e, RETRY_DELAY.as_secs());
-                }
-                tokio::select! {
-                    _ = sleep(RETRY_DELAY) => {}
-                    _ = lan.changed() => {}
-                    signal = wait_for_shutdown_signal() => return signal.map(|_| ()),
-                }
-            }
-            _ = lan.changed() => {
-                info!(target: "dlnaproxy", "LAN address changed, restarting");
+    let (stop_sender, stop) = StopSignal::new();
+    tokio::spawn(async move {
+        match wait_for_shutdown_signal().await {
+            Ok(name) => info!(target: "dlnaproxy", "{} received", name),
+            Err(e) => {
+                warn!(target: "dlnaproxy", "Failed to set up signal handler: {:#}. Shutdown handler disabled.", e);
+                // Keep running since we can't catch signals
+                std::future::pending::<()>().await;
             }
         }
-    }
+        stop_sender.send_replace(true);
+    });
+
+    relay::start(&config, &watch::Sender::new(Status::Stopped), stop).await?;
+    info!(target: "dlnaproxy", "Exiting!");
+    Ok(())
 }
 
-/// Stops a background task when it goes out of scope.
-struct AbortOnDrop(JoinHandle<()>);
+/// Waits for a shutdown signal (SIGINT or SIGTERM on Unix, Ctrl+C on Windows)
+async fn wait_for_shutdown_signal() -> Result<&'static str> {
+    #[cfg(unix)]
+    {
+        let mut sigterm = unix_signal(SignalKind::terminate())
+            .context("Failed to install SIGTERM handler")?;
 
-impl Drop for AbortOnDrop {
-    fn drop(&mut self) {
-        self.0.abort();
+        tokio::select! {
+            result = signal::ctrl_c() => {
+                result.context("Failed to wait for SIGINT")?;
+                Ok("SIGINT")
+            }
+            _ = sigterm.recv() => Ok("SIGTERM"),
+        }
     }
-}
 
-/// Relay and announce the remote server until shutdown. Everything stops when the future is dropped.
-async fn run(config: &Config, proxy: Option<SocketAddr>) -> Result<()> {
-    let ssdp_interface = ssdp::multicast_interface(proxy, config.broadcast_iface.as_deref())?;
-    let mut url = config.description_url.clone();
-    let tls = origin::tls_client_config()?;
-
-    let _tcp_proxy = if let Some(proxy_addr) = proxy {
-        let server_addrs = config::sockaddrs_from_url(&url)?;
-        let server_addr = server_addrs[0];
-        trace!(target: "dlnaproxy", "Resolved origin addresses: {:?}", server_addrs);
-
-        let origin = Origin::new(&url, server_addr, tls.clone())?;
-
-        // Clients on the LAN talk plain HTTP to us, whatever the origin uses.
-        // The scheme goes first: it decides which port counts as the default.
-        url.set_scheme("http").unwrap();
-        url.set_ip_host(proxy_addr.ip()).unwrap();
-        url.set_port(Some(proxy_addr.port())).unwrap();
-
-        let proxy = TCPProxy::new(
-            config.proxy_timeout,
-            config.stream_timeout,
-            server_addrs,
-            origin,
-            proxy_addr,
-            config.name_override.clone(),
-            config.allow_path.clone(),
-        );
-
-        trace!(target: "dlnaproxy", "server: {}", server_addr);
-
-        Some(AbortOnDrop(proxy.start(server_addr, proxy_addr).await?))
-    } else {
-        None
-    };
-
-    debug!(target: "dlnaproxy", "Desc URL: '{}', interval: {}s, verbosity: {}", url, config.period.as_secs(), config.verbose);
-
-    let wait_mode = config.wait.is_some();
-    let ssdp = SSDPManager::new(
-        url.as_str(),
-        config.period,
-        Some(config.connect_timeout),
-        config.broadcast_iface.clone(),
-        ssdp_interface,
-        tls,
-    )
-    .await?;
-
-    main_task(ssdp, wait_mode).await
+    #[cfg(not(unix))]
+    {
+        signal::ctrl_c()
+            .await
+            .context("Failed to install Ctrl+C handler")?;
+        Ok("Ctrl+C")
+    }
 }
 
 fn init_logging(verbosity: log::LevelFilter) -> Result<()> {

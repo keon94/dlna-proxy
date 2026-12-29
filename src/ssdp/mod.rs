@@ -20,6 +20,7 @@ use nix::sys::socket::{self, sockopt::BindToDevice};
 use broadcast::broadcast_task;
 use listener::listen_task;
 
+use crate::relay::StopSignal;
 use crate::ssdp::broadcast::SSDPBroadcast;
 use crate::ssdp::utils::InteractiveSSDP;
 
@@ -301,7 +302,22 @@ mod tests {
     }
 }
 
-pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {
+/// Announce the server and answer searches until stopped, then say goodbye.
+pub async fn main_task(
+    ssdp: SSDPManager,
+    wait_mode: bool,
+    report: impl Fn(&Result<()>),
+    stop: &StopSignal,
+) {
+    let broadcaster = ssdp.broadcaster.clone();
+
+    tokio::select! {
+        _ = announce_and_answer(ssdp, wait_mode, report) => {}
+        _ = stop.stopped() => broadcaster.say_goodbye().await,
+    }
+}
+
+async fn announce_and_answer(ssdp: SSDPManager, wait_mode: bool, report: impl Fn(&Result<()>)) {
     info!(target: "dlnaproxy", "Launched main task...");
 
     // Send initial byebye to clear any cache on listening devices.
@@ -327,13 +343,11 @@ pub async fn main_task(ssdp: SSDPManager, wait_mode: bool) -> Result<()> {
 
     // Run both here rather than in spawned tasks, so that they stop along with this one
     tokio::join!(
-        broadcast_task(ssdp.broadcaster, ssdp.broadcast_period),
+        broadcast_task(&ssdp.broadcaster, ssdp.broadcast_period, report),
         listen_task(
             ssdp.listen_socket,
             response_socket,
             ssdp.interactive_ssdp.clone(),
         ),
     );
-
-    Ok(())
 }

@@ -1,4 +1,4 @@
-.PHONY: build-linux build-windows windows-task
+.PHONY: build-linux build-windows windows-task install-tray
 
 LINUX_TARGET ?= x86_64-unknown-linux-gnu
 WINDOWS_TARGET ?= x86_64-pc-windows-gnu
@@ -15,7 +15,14 @@ build-linux:
 	cargo build --locked --release --target $(LINUX_TARGET)
 
 build-windows:
-	cargo build --locked --release --target $(WINDOWS_TARGET)
+	cargo build --locked --release --features tray --target $(WINDOWS_TARGET)
 
 windows-task:
 	"$(WINDOWS_POWERSHELL)" -NoProfile -ExecutionPolicy Bypass -File "$(WINDOWS_INSTALLER)" -ExecutablePath "$(WINDOWS_EXECUTABLE)" -ConfigPath "$(WINDOWS_CONFIG)" -TaskName "$(TASK_NAME)" -Force
+
+install-tray:
+	cargo build --locked --release --features tray --bin dlna-proxy-tray
+	install -Dm755 "$${CARGO_TARGET_DIR:-target}/release/dlna-proxy-tray" "$(HOME)/.local/bin/dlna-proxy-tray"
+	install -Dm644 assets/dlna-proxy.svg "$(HOME)/.local/share/icons/hicolor/scalable/apps/dlna-proxy.svg"
+	mkdir -p "$(HOME)/.local/share/applications"
+	sed 's|^Exec=.*|Exec="$(HOME)/.local/bin/dlna-proxy-tray"|' assets/dlna-proxy-tray.desktop > "$(HOME)/.local/share/applications/dlna-proxy-tray.desktop"

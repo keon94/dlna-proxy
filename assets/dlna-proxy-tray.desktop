@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=DLNA Proxy
+Comment=Share a remote media server on this network
+Exec=dlna-proxy-tray
+Icon=dlna-proxy
+Categories=Network;
+Terminal=false

@@ -1,6 +1,7 @@
 //! Finds this machine's address on the local network and reports when it changes.
 
 use std::{
+    fmt,
     net::{IpAddr, Ipv4Addr, SocketAddr},
     str::FromStr,
     time::Duration,
@@ -27,6 +28,15 @@ pub enum ProxyAddress {
     Fixed(SocketAddr),
     /// This port on whatever address the machine currently has on its LAN.
     Lan { port: u16 },
+}
+
+impl fmt::Display for ProxyAddress {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            ProxyAddress::Fixed(address) => address.fmt(f),
+            ProxyAddress::Lan { port } => write!(f, "auto:{port}"),
+        }
+    }
 }
 
 impl FromStr for ProxyAddress {
@@ -127,7 +137,7 @@ impl LanWatcher {
             pending: false,
             lost: false,
         };
-        watcher.current = watcher.detect().await;
+        watcher.current = detect(None).await;
         Ok(watcher)
     }
 
@@ -152,7 +162,7 @@ impl LanWatcher {
             for delay in SETTLE_DELAYS {
                 sleep(delay).await;
 
-                let found = self.detect().await;
+                let found = detect(self.current).await;
                 debug!(target: "dlnaproxy", "Network change: LAN address {:?} -> {:?}", self.current, found);
 
                 if found != self.current || (self.lost && found.is_some()) {
@@ -169,17 +179,16 @@ impl LanWatcher {
             self.pending = false;
         }
     }
+}
 
-    async fn detect(&self) -> Option<Ipv4Addr> {
-        let current = self.current;
-        // Asks the operating system about every adapter, which can block for a moment
-        tokio::task::spawn_blocking(move || choose(lan_candidates(), current))
-            .await
-            .unwrap_or_else(|e| {
-                warn!(target: "dlnaproxy", "Failed to list network interfaces: {}", e);
-                current
-            })
-    }
+async fn detect(current: Option<Ipv4Addr>) -> Option<Ipv4Addr> {
+    // Asks the operating system about every adapter, which can block for a moment
+    tokio::task::spawn_blocking(move || choose(lan_candidates(), current))
+        .await
+        .unwrap_or_else(|e| {
+            warn!(target: "dlnaproxy", "Failed to list network interfaces: {}", e);
+            current
+        })
 }
 
 #[cfg(test)]
@@ -209,6 +218,9 @@ mod tests {
             "auto:8096".parse::<ProxyAddress>().unwrap(),
             ProxyAddress::Lan { port: 8096 }
         );
+        for text in ["192.0.2.51:8096", "auto:8096"] {
+            assert_eq!(text.parse::<ProxyAddress>().unwrap().to_string(), text);
+        }
         for bad in ["auto", "auto:", "auto:0", "auto:70000", "auto:x", "192.0.2.51", ""] {
             assert!(bad.parse::<ProxyAddress>().is_err(), "{bad}");
         }
