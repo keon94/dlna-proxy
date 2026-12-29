@@ -1,6 +1,9 @@
 //! Starts the app when the user signs in. Needs no administrator rights.
 
-use std::{env, path::Path};
+use std::{
+    env,
+    path::{Path, PathBuf},
+};
 
 use anyhow::Result;
 
@@ -10,9 +13,18 @@ pub use platform::is_enabled;
 
 pub fn set_enabled(enabled: bool, config: &Path) -> Result<()> {
     if enabled {
-        platform::enable(&command(&env::current_exe()?, config))
+        platform::enable(&command(&program()?, config))
     } else {
         platform::disable()
+    }
+}
+
+/// What to start. An AppImage runs from a folder that is gone after it exits, and names its file.
+fn program() -> Result<PathBuf> {
+    let program = env::current_exe()?;
+    match (env::var_os("APPDIR"), env::var_os("APPIMAGE")) {
+        (Some(folder), Some(file)) if program.starts_with(&folder) => Ok(file.into()),
+        _ => Ok(program),
     }
 }
 

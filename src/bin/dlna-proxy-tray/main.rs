@@ -18,6 +18,7 @@ use tokio::sync::watch;
 
 use dlna_proxy::config::{Config, Settings};
 use dlna_proxy::relay::{supervise, Status};
+use instance::Request;
 
 slint::include_modules!();
 
@@ -35,6 +36,14 @@ struct Args {
     /// Start without opening the window.
     #[clap(long)]
     background: bool,
+
+    /// Quit the app that is already running, if any, and wait until it is gone.
+    #[clap(long)]
+    quit: bool,
+
+    /// Like --quit, and no longer start at sign-in. For uninstallers.
+    #[clap(long, hide = true)]
+    uninstall: bool,
 }
 
 /// Everything the window and the tray menu act on. Lives on the UI thread.
@@ -157,6 +166,12 @@ fn main() -> Result<()> {
     };
 
     let runtime = tokio::runtime::Runtime::new()?;
+    if args.uninstall {
+        autostart::set_enabled(false, &path)?;
+    }
+    if args.quit || args.uninstall {
+        return runtime.block_on(instance::quit_running());
+    }
     let Some(mut instance) = runtime.block_on(instance::claim())? else {
         // The app is already running and opens its window now
         return Ok(());
@@ -220,11 +235,18 @@ fn main() -> Result<()> {
     let tray = app.tray.as_weak();
     runtime.spawn(async move {
         loop {
-            if let Err(e) = instance.asked_to_open().await {
-                warn!(target: "dlnaproxy", "Can't be opened by starting it again: {:#}", e);
-                return;
+            match instance.next_request().await {
+                Ok(Request::Open) => {
+                    let _ = tray.upgrade_in_event_loop(|tray| tray.invoke_open());
+                }
+                Ok(Request::Quit) => {
+                    let _ = slint::quit_event_loop();
+                }
+                Err(e) => {
+                    warn!(target: "dlnaproxy", "Can't be opened by starting it again: {:#}", e);
+                    return;
+                }
             }
-            let _ = tray.upgrade_in_event_loop(|tray| tray.invoke_open());
         }
     });
 

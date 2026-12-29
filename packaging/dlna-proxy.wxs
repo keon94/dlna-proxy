@@ -1,0 +1,55 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Installs the desktop app for the current user, without administrator rights. Built with wixl by build.sh. -->
+<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi">
+  <!-- The UpgradeCode must never change: it is how Windows finds the version to replace. -->
+  <Product Id="*" Name="DLNA Proxy" Manufacturer="dlna-proxy contributors" Language="1033"
+           Version="$(var.Version)" UpgradeCode="6B1F5B0E-3F0C-4D0B-9A52-7A0F7D1F6C11">
+    <Package InstallerVersion="500" Compressed="yes" InstallScope="perUser" Description="DLNA Proxy" />
+    <Media Id="1" Cabinet="app.cab" EmbedCab="yes" />
+    <MajorUpgrade DowngradeErrorMessage="A newer version of DLNA Proxy is already installed." />
+
+    <Icon Id="app.ico" SourceFile="dlna-proxy.ico" />
+    <Property Id="ARPPRODUCTICON" Value="app.ico" />
+    <Property Id="ARPURLINFOABOUT" Value="https://github.com/keon94/dlna-proxy" />
+    <Property Id="ARPNOMODIFY" Value="1" />
+
+    <Directory Id="TARGETDIR" Name="SourceDir">
+      <Directory Id="LocalAppDataFolder">
+        <Directory Id="ProgramsFolder" Name="Programs">
+          <Directory Id="INSTALLDIR" Name="DLNA Proxy">
+            <Component Id="App" Guid="0F8F6B56-5A4E-4A53-8F0B-6C8A4E1B2D01">
+              <File Id="App.exe" Name="dlna-proxy-tray.exe" Source="dlna-proxy-tray.exe" />
+              <File Id="License" Name="LICENSE.txt" Source="LICENSE" />
+              <RegistryValue Root="HKCU" Key="Software\DLNA Proxy" Name="InstallDir" Type="string" Value="[INSTALLDIR]" KeyPath="yes" />
+              <RemoveFolder Id="RemoveInstallDir" On="uninstall" />
+            </Component>
+          </Directory>
+        </Directory>
+      </Directory>
+      <Directory Id="ProgramMenuFolder">
+        <Component Id="Shortcut" Guid="0F8F6B56-5A4E-4A53-8F0B-6C8A4E1B2D02">
+          <Shortcut Id="StartMenu" Name="DLNA Proxy" Target="[INSTALLDIR]dlna-proxy-tray.exe" WorkingDirectory="INSTALLDIR" Icon="app.ico" />
+          <RegistryValue Root="HKCU" Key="Software\DLNA Proxy" Name="Shortcut" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </Directory>
+
+    <!-- The running app would keep its own file in use. In an upgrade, the new version is started before the
+         old one is removed, which must leave it alone then. -->
+    <CustomAction Id="QuitApp" FileKey="App.exe" ExeCommand="--quit" Return="ignore" />
+    <CustomAction Id="CleanUp" FileKey="App.exe" ExeCommand="--uninstall" Return="ignore" />
+    <CustomAction Id="OpenApp" FileKey="App.exe" ExeCommand="" Return="asyncNoWait" />
+    <CustomAction Id="RestartApp" FileKey="App.exe" ExeCommand="--background" Return="asyncNoWait" />
+    <InstallExecuteSequence>
+      <Custom Action="QuitApp" After="CostFinalize">(Installed AND NOT UPGRADINGPRODUCTCODE) OR WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="CleanUp" After="QuitApp">REMOVE="ALL" AND NOT UPGRADINGPRODUCTCODE</Custom>
+      <Custom Action="OpenApp" After="InstallFinalize">NOT Installed AND NOT WIX_UPGRADE_DETECTED</Custom>
+      <Custom Action="RestartApp" After="OpenApp">NOT REMOVE AND (Installed OR WIX_UPGRADE_DETECTED)</Custom>
+    </InstallExecuteSequence>
+
+    <Feature Id="Main" Level="1">
+      <ComponentRef Id="App" />
+      <ComponentRef Id="Shortcut" />
+    </Feature>
+  </Product>
+</Wix>

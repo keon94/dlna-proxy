@@ -4,6 +4,24 @@ All notable changes to this project will be documented in this file.
 
 This project is a fork of [Nic0w/dlnaproxy](https://github.com/Nic0w/dlnaproxy).
 
+## [0.7.0] - 2026-12-29
+
+### Added
+
+- **Desktop app** for Windows and Linux, with a tray icon and a window for the settings, which apply without a restart. Comes as a Windows installer and a Linux AppImage.
+- **HTTPS servers**: the description URL can use `https://`.
+- **`auto:PORT`** as the proxy address follows this machine's LAN address.
+- `make release-windows` and `make release-linux` build the packages of the desktop app.
+
+### Changed
+
+- Announcements are logged only when their result changes.
+- A `period` of 0 is refused.
+
+### Fixed
+
+- A request for the server's description that never got an answer stopped the announcements for good. It now ends after 15 seconds.
+
 ## [0.5.0] - 2026-01-09
 
 ### Added

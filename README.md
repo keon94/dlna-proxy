@@ -93,9 +93,27 @@ GNOME needs an extension to show tray icons, such as AppIndicator. Without one, 
 
 A firewall has to let your local network reach UDP port 1900 and the port you chose.
 
+### Installing
+
+Download it from the [releases of this fork](https://github.com/keon94/dlna-proxy/releases), for 64-bit x86 computers:
+
+- **Windows**: the `.msi` installs it for your user, without administrator rights, and opens it. A newer `.msi` replaces it and keeps your settings. The installer is not signed, so Windows may warn about it.
+- **Linux**: make the `.AppImage` executable and start it. It needs glibc 2.35 or newer (Ubuntu 22.04, Debian 12, Fedora 36), fontconfig, and a desktop with Wayland or X11.
+
+Or build it yourself:
+
 ```bash
 make build-windows   # dlna-proxy-tray.exe, from Linux or WSL
 make install-tray    # builds for this Linux user: ~/.local/bin and the app menu
+```
+
+### Building the release packages
+
+Both run in a container and need only Podman or Docker. The packages end up in `dist/`.
+
+```bash
+make release-windows   # dlna-proxy-VERSION-windows-x86_64.msi
+make release-linux     # dlna-proxy-VERSION-linux-x86_64.AppImage
 ```
 
 ## Usage

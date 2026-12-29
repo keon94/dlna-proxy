@@ -1,0 +1,20 @@
+# Everything needed to build the release packages, see `make release-windows` and `make release-linux`.
+# The AppImage runs on distributions with this C library (2.35) or a newer one, so keep the base old.
+FROM docker.io/library/rust:1.100-bookworm AS rust
+RUN rustup target add x86_64-pc-windows-gnu
+
+FROM docker.io/library/ubuntu:22.04
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates curl gcc libc6-dev libfontconfig-dev pkg-config \
+        gcc-mingw-w64-x86-64 wixl msitools \
+        desktop-file-utils squashfs-tools \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=rust /usr/local/cargo /usr/local/cargo
+COPY --from=rust /usr/local/rustup /usr/local/rustup
+ENV RUSTUP_HOME=/usr/local/rustup PATH=/usr/local/cargo/bin:$PATH
+
+# The part of an AppImage that mounts and starts the rest
+RUN curl -fsSL -o /opt/appimage-runtime https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64 \
+    && echo "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d  /opt/appimage-runtime" | sha256sum -c
